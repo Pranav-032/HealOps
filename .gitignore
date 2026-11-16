@@ -1,0 +1,60 @@
+# Virtual Environment
+venv/
+.venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# Dependencies
+node_modules/
+frontend_sre_dashboard/node_modules/
+frontend_shopstream/node_modules/
+
+# Archives
+*.zip
+*.tar.gz
+*.rar
+*.7z
+
+# Python cache & compiled bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+frontend_sre_dashboard/dist/
+frontend_shopstream/dist/
+
+# Environment Secrets
+.env
+!.env.example
+*.local
+
+# SQLite & Runtime State
+*.db
+*.sqlite3
+!backend/module_2_diagnostics/data/chroma_db/.gitkeep
+.drained_*
+.main_faulty_backup.py
+data/canary_sandbox/
+data/chatops_history/
+data/github_prs/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+*.bak
+*.tmp
+*.swp
+
+

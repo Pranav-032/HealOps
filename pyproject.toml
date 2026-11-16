@@ -1,0 +1,15 @@
+[tool.ruff]
+line-length = 300
+target-version = "py310"
+
+[tool.ruff.lint]
+ignore = [
+    "E501", "BLE001", "C408", "F841", "S110", "E722", "F541",
+    "W292", "W293", "W291", "G201", "RUF022", "PLW0602", "F401",
+    "RUF012", "SIM102", "SIM103", "UP006", "UP045", "PIE810",
+    "TRY203", "ASYNC210", "I001"
+]
+
+[tool.pyright]
+reportOptionalMemberAccess = "none"
+reportGeneralTypeIssues = "none"

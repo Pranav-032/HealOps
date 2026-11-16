@@ -1,0 +1,22 @@
+version: '3.8'
+
+services:
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: healops-prometheus
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: healops-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_storage:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  ollama_storage:
+

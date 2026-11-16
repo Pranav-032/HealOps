@@ -1,0 +1,266 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+@import "tailwindcss";
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   HealOps Aerospace SRE Command Center — Mission-Critical Design System
+   Aesthetic: Aerospace & Cybersecurity Dark Mode (slate-950 / zinc-900 / zinc-800)
+   Zero pure-black flat surfaces. High density, tabular numeric alignment.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+:root {
+  --bg-app: #030712;         /* slate-950 */
+  --bg-surface-0: #090d16;    /* elevated dark slate */
+  --bg-surface-1: #111827;    /* slate-900 */
+  --bg-surface-2: #18181b;    /* zinc-900 */
+  --bg-surface-3: #27272a;    /* zinc-800 */
+  
+  --border-subtle: #27272a;  /* zinc-800 */
+  --border-default: #3f3f46; /* zinc-700 */
+  --border-active: rgba(99, 102, 241, 0.5);
+  --border-danger: rgba(244, 63, 94, 0.45);
+  --border-success: rgba(16, 185, 129, 0.45);
+
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--bg-app);
+  color: #F1F5F9;
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Monospace with tabular numerals */
+.tabular-nums, .font-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1, 'zero' 1;
+}
+
+/* Minimalist Dark Scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: #030712;
+}
+::-webkit-scrollbar-thumb {
+  background: #3f3f46;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #71717a;
+}
+
+/* SRE Surface Containers */
+.sre-panel {
+  background-color: var(--bg-surface-0);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.75rem;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.sre-card {
+  background-color: var(--bg-surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.75rem;
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.sre-card:hover {
+  border-color: #52525b;
+  background-color: var(--bg-surface-2);
+}
+
+/* Telemetry KPI Card */
+.sre-kpi {
+  background-color: var(--bg-surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.75rem;
+  padding: 1.25rem;
+  position: relative;
+  overflow: hidden;
+  transition: all 0.2s ease;
+}
+.sre-kpi:hover {
+  border-color: #52525b;
+  transform: translateY(-1px);
+}
+.sre-kpi-critical {
+  border-color: var(--border-danger);
+  background: linear-gradient(180deg, rgba(244, 63, 94, 0.12) 0%, var(--bg-surface-1) 100%);
+  box-shadow: 0 0 20px -3px rgba(244, 63, 94, 0.25);
+}
+
+/* Navigation Tabs */
+.sre-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.875rem;
+  border-radius: 0.5rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: #94A3B8;
+  background: transparent;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+.sre-tab:hover {
+  color: #F8FAFC;
+  background-color: rgba(255, 255, 255, 0.05);
+}
+.sre-tab.active {
+  color: #FFFFFF;
+  background-color: rgba(99, 102, 241, 0.18);
+  border-color: rgba(99, 102, 241, 0.45);
+  box-shadow: 0 0 16px rgba(99, 102, 241, 0.18);
+}
+
+/* Buttons */
+.sre-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.5rem 1rem;
+  border-radius: 0.5rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: #FFFFFF;
+  background: linear-gradient(135deg, #6366F1 0%, #4F46E5 100%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 2px 8px rgba(79, 70, 229, 0.35);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.sre-btn-primary:hover {
+  background: linear-gradient(135deg, #4F46E5 0%, #4338CA 100%);
+  box-shadow: 0 4px 14px rgba(79, 70, 229, 0.5);
+  transform: translateY(-0.5px);
+}
+.sre-btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.sre-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.875rem;
+  border-radius: 0.5rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: #CBD5E1;
+  background-color: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.sre-btn-secondary:hover {
+  color: #FFFFFF;
+  background-color: rgba(255, 255, 255, 0.09);
+  border-color: #52525b;
+}
+
+/* Status Badges */
+.badge-p1 {
+  background: rgba(244, 63, 94, 0.15);
+  color: #FDA4AF;
+  border: 1px solid rgba(244, 63, 94, 0.35);
+}
+.badge-p2 {
+  background: rgba(245, 158, 11, 0.15);
+  color: #FCD34D;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+.badge-p3 {
+  background: rgba(59, 130, 246, 0.15);
+  color: #93C5FD;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+}
+.badge-success {
+  background: rgba(16, 185, 129, 0.15);
+  color: #6EE7B7;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+/* Topology Pulse & Flow Connectors */
+@keyframes pulseBeam {
+  0% { stroke-dashoffset: 40; }
+  100% { stroke-dashoffset: 0; }
+}
+.pulse-connector {
+  stroke-dasharray: 6 6;
+  animation: pulseBeam 1.2s linear infinite;
+}
+
+@keyframes flowDown {
+  0% { transform: translateY(0); opacity: 0.2; }
+  50% { opacity: 1; }
+  100% { transform: translateY(100%); opacity: 0.2; }
+}
+.flow-packet {
+  animation: flowDown 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Luminous Aerospace Glows */
+.glow-indigo {
+  box-shadow: 0 0 25px -5px rgba(99, 102, 241, 0.4), 0 0 10px -2px rgba(99, 102, 241, 0.2);
+}
+.glow-emerald {
+  box-shadow: 0 0 25px -5px rgba(16, 185, 129, 0.4), 0 0 10px -2px rgba(16, 185, 129, 0.2);
+}
+.glow-rose {
+  box-shadow: 0 0 25px -5px rgba(244, 63, 94, 0.45), 0 0 10px -2px rgba(244, 63, 94, 0.2);
+}
+.glow-amber {
+  box-shadow: 0 0 25px -5px rgba(245, 158, 11, 0.4), 0 0 10px -2px rgba(245, 158, 11, 0.2);
+}
+
+/* Scanning Pipeline */
+@keyframes scanline {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+.pipeline-scanline {
+  position: relative;
+  overflow: hidden;
+}
+.pipeline-scanline::after {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0; bottom: 0;
+  background: linear-gradient(90deg, transparent, rgba(99, 102, 241, 0.6), transparent);
+  animation: scanline 2.5s infinite;
+}
+
+/* Terminal Line Highlights for AST Patch Viewer */
+.diff-line-insert {
+  background-color: rgba(16, 185, 129, 0.12);
+  color: #6EE7B7;
+  border-left: 2px solid #10B981;
+}
+.diff-line-delete {
+  background-color: rgba(244, 63, 94, 0.12);
+  color: #FDA4AF;
+  border-left: 2px solid #F43F5E;
+}
+.diff-line-ctx {
+  color: #94A3B8;
+  border-left: 2px solid transparent;
+}

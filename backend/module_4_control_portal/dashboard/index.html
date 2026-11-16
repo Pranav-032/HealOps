@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>HealOps // Control Portal</title>
+
+    <!-- Cyber / Developer Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+
+    <link
+        href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+        rel="stylesheet">
+
+    <!-- Dashboard Styles -->
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+    <!-- =========================================================
+         GLOBAL HUD BACKGROUND
+         ========================================================= -->
+
+    <div class="hud-background">
+        <div class="hud-grid"></div>
+        <div class="hud-scanlines"></div>
+        <div class="hud-vignette"></div>
+    </div>
+
+
+    <!-- =========================================================
+         APPLICATION SHELL
+         ========================================================= -->
+
+    <div class="app-shell">
+
+        <!-- =====================================================
+             TOP NAVIGATION / SYSTEM HEADER
+             ===================================================== -->
+
+        <header class="topbar">
+
+            <div class="brand-section">
+
+                <div class="brand-icon">
+                    <span>⬡</span>
+                </div>
+
+                <div class="brand-text">
+                    <div class="brand-title">
+                        HEAL<span>OPS</span>
+                    </div>
+
+                    <div class="brand-subtitle">
+                        AUTONOMOUS OPERATIONS CONTROL PORTAL
+                    </div>
+                </div>
+
+            </div>
+
+
+            <div class="topbar-center">
+
+                <div class="system-clock" id="system-clock">
+                    --:--:--
+                </div>
+
+                <div class="connection-indicator">
+                    <span class="status-dot status-dot-online" id="gateway-status-dot"></span>
+
+                    <span id="gateway-status-text">
+                        SYSTEM ONLINE
+                    </span>
+                </div>
+
+            </div>
+
+
+            <div class="topbar-actions">
+
+                <button class="hud-button secondary" id="refresh-button" type="button">
+                    <span class="button-icon">↻</span>
+                    REFRESH
+                </button>
+
+                <div class="api-endpoint">
+                    <span class="endpoint-label">GATEWAY</span>
+                    <span class="endpoint-value">
+                        localhost:8000
+                    </span>
+                </div>
+
+            </div>
+
+        </header>
+
+
+        <!-- =====================================================
+             MAIN CONTENT
+             ===================================================== -->
+
+        <main class="main-content">
+
+
+            <!-- =================================================
+                 SYSTEM OVERVIEW
+                 ================================================= -->
+
+            <section class="section-block">
+
+                <div class="section-header">
+
+                    <div>
+                        <div class="section-kicker">
+                            // SYSTEM TELEMETRY
+                        </div>
+
+                        <h1 class="section-title">
+                            Operations Overview
+                        </h1>
+                    </div>
+
+                    <div class="live-indicator">
+                        <span class="live-dot"></span>
+                        LIVE TELEMETRY
+                    </div>
+
+                </div>
+
+
+                <div class="metrics-grid">
+
+                    <!-- Active Alerts -->
+
+                    <article class="metric-card alert-metric">
+
+                        <div class="metric-card-header">
+                            <span class="metric-label">
+                                ACTIVE ALERTS
+                            </span>
+
+                            <span class="metric-icon">
+                                ⚠
+                            </span>
+                        </div>
+
+                        <div class="metric-value" id="metric-active-alerts">
+                            0
+                        </div>
+
+                        <div class="metric-footer">
+                            <span class="metric-status danger">
+                                INCIDENT QUEUE
+                            </span>
+
+                            <span class="metric-decoration">
+                                // 01
+                            </span>
+                        </div>
+
+                    </article>
+
+
+                    <!-- Pending Diagnoses -->
+
+                    <article class="metric-card diagnosis-metric">
+
+                        <div class="metric-card-header">
+                            <span class="metric-label">
+                                PENDING AI APPROVALS
+                            </span>
+
+                            <span class="metric-icon">
+                                ◉
+                            </span>
+                        </div>
+
+                        <div class="metric-value" id="metric-pending-approvals">
+                            0
+                        </div>
+
+                        <div class="metric-footer">
+                            <span class="metric-status cyan">
+                                XAI ENGINE
+                            </span>
+
+                            <span class="metric-decoration">
+                                // 02
+                            </span>
+                        </div>
+
+                    </article>
+
+
+                    <!-- Executions -->
+
+                    <article class="metric-card execution-metric">
+
+                        <div class="metric-card-header">
+                            <span class="metric-label">
+                                TOTAL EXECUTIONS
+                            </span>
+
+                            <span class="metric-icon">
+                                ⚡
+                            </span>
+                        </div>
+
+                        <div class="metric-value" id="metric-total-executions">
+                            0
+                        </div>
+
+                        <div class="metric-footer">
+                            <span class="metric-status emerald">
+                                ACTION ENGINE
+                            </span>
+
+                            <span class="metric-decoration">
+                                // 03
+                            </span>
+                        </div>
+
+                    </article>
+
+
+                    <!-- Gateway -->
+
+                    <article class="metric-card gateway-metric">
+
+                        <div class="metric-card-header">
+                            <span class="metric-label">
+                                API GATEWAY
+                            </span>
+
+                            <span class="metric-icon">
+                                ◈
+                            </span>
+                        </div>
+
+                        <div class="metric-value metric-online" id="metric-gateway">
+                            ONLINE
+                        </div>
+
+                        <div class="metric-footer">
+
+                            <span class="gateway-mini-dot" id="gateway-mini-dot"></span>
+
+                            <span class="metric-status emerald" id="gateway-mini-status">
+                                CONNECTED
+                            </span>
+
+                            <span class="metric-decoration">
+                                // 04
+                            </span>
+
+                        </div>
+
+                    </article>
+
+                </div>
+
+            </section>
+
+
+            <!-- =================================================
+                 ACTIVE INCIDENTS
+                 ================================================= -->
+
+            <section class="section-block">
+
+                <div class="section-header">
+
+                    <div>
+                        <div class="section-kicker">
+                            // INCIDENT RESPONSE
+                        </div>
+
+                        <h2 class="section-title">
+                            Active Incidents
+                        </h2>
+                    </div>
+
+                    <div class="section-meta">
+                        POLL INTERVAL
+                        <span>2000ms</span>
+                    </div>
+
+                </div>
+
+
+                <!-- Loading state -->
+
+                <div class="loading-panel" id="alerts-loading">
+
+                    <div class="loading-spinner"></div>
+
+                    <div class="loading-text">
+                        CONNECTING TO TELEMETRY STREAM...
+                    </div>
+
+                </div>
+
+
+                <!-- Empty state -->
+
+                <div class="empty-state hidden" id="alerts-empty">
+
+                    <div class="empty-state-icon">
+                        ✓
+                    </div>
+
+                    <div class="empty-state-title">
+                        NO ACTIVE INCIDENTS
+                    </div>
+
+                    <div class="empty-state-description">
+                        All monitored services are operating within
+                        defined thresholds.
+                    </div>
+
+                    <div class="empty-state-status">
+                        SYSTEM NOMINAL
+                    </div>
+
+                </div>
+
+
+                <!-- Dynamic incident cards -->
+
+                <div class="incidents-container" id="incidents-container"></div>
+
+            </section>
+
+
+            <!-- =================================================
+                 EXECUTION AUDIT LOG
+                 ================================================= -->
+
+            <section class="section-block">
+
+                <div class="section-header">
+
+                    <div>
+                        <div class="section-kicker">
+                            // ACTION HISTORY
+                        </div>
+
+                        <h2 class="section-title">
+                            Remediation Audit Log
+                        </h2>
+                    </div>
+
+                    <div class="section-meta">
+                        EXECUTION HISTORY
+                    </div>
+
+                </div>
+
+
+                <div class="audit-panel">
+
+                    <div class="audit-table-wrapper">
+
+                        <table class="audit-table">
+
+                            <thead>
+                                <tr>
+                                    <th>EXECUTION ID</th>
+                                    <th>DIAGNOSIS ID</th>
+                                    <th>STATUS</th>
+                                    <th>ACTION</th>
+                                    <th>TIMESTAMP</th>
+                                </tr>
+                            </thead>
+
+                            <tbody id="execution-history-body">
+
+                                <tr class="audit-empty-row">
+
+                                    <td colspan="5">
+                                        No execution history available.
+                                    </td>
+
+                                </tr>
+
+                            </tbody>
+
+                        </table>
+
+                    </div>
+
+                </div>
+
+            </section>
+
+
+        </main>
+
+
+        <!-- =====================================================
+             FOOTER
+             ===================================================== -->
+
+        <footer class="system-footer">
+
+            <div class="footer-left">
+                <span class="footer-symbol">⬡</span>
+                HEALOPS CONTROL SYSTEM
+            </div>
+
+            <div class="footer-center">
+                HUMAN-IN-THE-LOOP REMEDIATION
+            </div>
+
+            <div class="footer-right">
+                <span id="last-updated">
+                    LAST SYNC: --
+                </span>
+            </div>
+
+        </footer>
+
+    </div>
+
+
+    <!-- =========================================================
+         TOAST / NOTIFICATION SYSTEM
+         ========================================================= -->
+
+    <div class="toast-container" id="toast-container"></div>
+
+
+    <!-- =========================================================
+         MODAL ROOT
+         ========================================================= -->
+
+    <div class="modal-backdrop hidden" id="modal-backdrop">
+
+        <div class="modal" id="modal" role="dialog" aria-modal="true">
+
+            <div class="modal-header">
+
+                <div class="modal-title">
+                    SYSTEM ACTION
+                </div>
+
+                <button class="modal-close" id="modal-close" type="button" aria-label="Close">
+                    ×
+                </button>
+
+            </div>
+
+            <div class="modal-body" id="modal-body"></div>
+
+            <div class="modal-actions" id="modal-actions"></div>
+
+        </div>
+
+    </div>
+
+
+    <!-- =========================================================
+         JAVASCRIPT
+         ========================================================= -->
+
+    <script src="app.js"></script>
+
+</body>
+
+</html>

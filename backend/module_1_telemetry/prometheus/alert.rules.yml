@@ -1,0 +1,30 @@
+groups:
+  - name: healops_container_alerts
+    rules:
+      - alert: ContainerHighMemory
+        expr: (container_memory_usage_bytes / container_spec_memory_limit_bytes) * 100 > 85
+        for: 10s
+        labels:
+          severity: CRITICAL
+        annotations:
+          summary: "High Memory usage detected on container {{ $labels.container_name }}"
+          description: "Container memory usage exceeds 85% for more than 10 seconds."
+
+      - alert: ContainerCPUThrottling
+        expr: rate(container_cpu_cfs_throttled_periods_total[1m]) / rate(container_cpu_cfs_periods_total[1m]) * 100 > 95
+        for: 10s
+        labels:
+          severity: WARNING
+        annotations:
+          summary: "CPU throttling spike on container {{ $labels.container_name }}"
+          description: "Container CPU throttling hit 95% threshold."
+
+      - alert: ContainerCrashLoop
+        expr: rate(container_last_seen{status="exited"}[1m]) > 0 or increase(container_restart_count[1m]) > 0
+        for: 0s
+        labels:
+          severity: CRITICAL
+        annotations:
+          summary: "CrashLoopBackOff or abnormal restart on container {{ $labels.container_name }}"
+          description: "Container exited unexpectedly or restart count increased within 1 minute."
+          
