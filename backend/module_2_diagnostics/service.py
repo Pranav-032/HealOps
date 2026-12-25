@@ -1,9 +1,10 @@
 import logging
 import uuid
 from datetime import datetime, timezone
+from typing import Any
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, HTTPException, status
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, status
 
 from common.config import settings
 from common.schemas.diagnostics import DiagnosticResult
@@ -67,6 +68,18 @@ def health_check():
     return {"status": "healthy", "service": "module_2_diagnostics"}
 
 
+@app.post("/rag/index", status_code=status.HTTP_200_OK)
+def index_remediation(payload: dict[str, Any] = Body(...)):
+    """Indexes a verified remediation into ChromaDB using the preloaded VectorStoreManager."""
+    orchestrator.vector_store_manager.index_successful_remediation(
+        alert_type=str(payload.get("alert_type", "UNKNOWN")),
+        logs=str(payload.get("logs", "No log context available.")),
+        proposed_code_fix=str(payload.get("proposed_code_fix", "")),
+        execution_id=str(payload.get("execution_id", "")),
+    )
+    return {"indexed": True, "alert_type": payload.get("alert_type")}
+
+
 # --------------------------------------------------------------------------
 # Primary diagnosis endpoint
 # --------------------------------------------------------------------------
@@ -90,6 +103,7 @@ async def diagnose_alert(payload: AlertPayload, background_tasks: BackgroundTask
             severity=payload.severity,
             raw_logs=payload.logs or "",
             target_file=payload.target_file or "",
+            alert_id=payload.alert_id,
         )
 
         diagnosis_data = state_output.get("diagnosis") or {}
@@ -98,6 +112,7 @@ async def diagnose_alert(payload: AlertPayload, background_tasks: BackgroundTask
         diagnostic_result = DiagnosticResult(
             diagnosis_id=f"diag-{uuid.uuid4().hex[:8]}",
             alert_id=payload.alert_id,
+            alert_type=payload.alert_type,
             root_cause=diagnosis_data.get(
                 "root_cause",
                 "Root cause undetermined. Manual investigation required."
@@ -105,6 +120,10 @@ async def diagnose_alert(payload: AlertPayload, background_tasks: BackgroundTask
             confidence_score=state_output.get("confidence_score", 0.0),
             recommended_action=diagnosis_data.get("action_type", "PATCH_FILE"),
             target_file=diagnosis_data.get("target_file", payload.target_file),
+            target_function=diagnosis_data.get("target_function"),
+            lineno=diagnosis_data.get("lineno"),
+            end_lineno=diagnosis_data.get("end_lineno"),
+            patched_function_code=diagnosis_data.get("patched_function_code"),
             proposed_code_fix=diagnosis_data.get("proposed_code_fix"),
             rag_references=[
                 doc.get("content", "")[:200]
@@ -115,6 +134,12 @@ async def diagnose_alert(payload: AlertPayload, background_tasks: BackgroundTask
                 "remediation_params",
                 {"container_id": payload.container_id}
             ),
+            validation_passed=diagnosis_data.get("validation_passed"),
+            validation_error=diagnosis_data.get("validation_error"),
+            canary_report=diagnosis_data.get("canary_report"),
+            needs_human_intervention=bool(diagnosis_data.get("needs_human_intervention", False)),
+            escalation_payload=diagnosis_data.get("escalation_payload") or state_output.get("escalation_payload"),
+            retry_count=int(state_output.get("retry_count", 0)),
             timestamp=datetime.now(timezone.utc),
         )
 

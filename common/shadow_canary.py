@@ -1,29 +1,243 @@
 """
 HealOps Ephemeral Shadow Canary Sandbox.
-Executes pre-flight AST compilation, synthetic crash replay probes, and
-regression validation in an isolated temporary scratch environment before
-any candidate patch is committed to live production.
+
+Executes pre-flight AST compilation, isolated workspace cloning, and a real
+subprocess FastAPI `TestClient` execution against an ephemeral SQLite DB copy
+to reproduce the exact failing endpoint/defect before promoting any candidate patch.
 """
+
+from __future__ import annotations
+
 import ast
+import json
 import logging
 import os
 import shutil
+import subprocess
+import sys
 import time
 import uuid
 from typing import Any
 
 logger = logging.getLogger("healops.canary_sandbox")
 
-_SANDBOX_BASE_DIR = os.path.normpath(
-    os.path.join(os.path.dirname(__file__), "..", "data", "canary_sandbox")
-)
+_REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+_SANDBOX_BASE_DIR = os.path.join(_REPO_ROOT, "backend", "data", "canary_sandbox")
 
 # In-memory audit history of canary runs (available to SRE Dashboard)
 CANARY_EXECUTION_HISTORY: list[dict[str, Any]] = []
 
 
+_ISOLATED_PROBE_RUNNER = r'''
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+
+sandbox_app_dir = sys.argv[1]
+alert_type = (sys.argv[2] or "UNKNOWN").upper()
+module_file = sys.argv[3]
+
+sys.path.insert(0, sandbox_app_dir)
+os.environ["SHOPSTREAM_PORT"] = "18082"
+
+results = {"ok": False, "probes": [], "error": None}
+
+try:
+    import main as target_mod
+    from fastapi.testclient import TestClient
+
+    # Isolate SQLite DB and alert dispatcher per canary run so production is never touched
+    iso_db = os.path.join(sandbox_app_dir, "canary_shopstream.db")
+    target_mod.DB_PATH = iso_db
+    target_mod.dispatch_healops_alert = lambda *a, **kw: None
+    target_mod._init_db()
+
+    _last_canary_tb = []
+
+    @target_mod.app.middleware("http")
+    async def _canary_capture_exc(request, call_next):
+        try:
+            return await call_next(request)
+        except Exception:
+            import traceback as _tb
+            _last_canary_tb.append(_tb.format_exc()[-900:])
+            raise
+
+    def _resp_detail(resp) -> str:
+        if _last_canary_tb:
+            return _last_canary_tb[-1]
+        return (resp.text or "")[:300]
+
+    with TestClient(target_mod.app, raise_server_exceptions=False) as client:
+        # 1. Baseline invariant probes (must return HTTP 200)
+        for ep in ["/health", "/api/products", "/api/inventory"]:
+            _last_canary_tb.clear()
+            t0 = time.monotonic()
+            resp = client.get(ep)
+            lat = round((time.monotonic() - t0) * 1000, 2)
+            if resp.status_code != 200:
+                raise AssertionError(f"Baseline endpoint {ep} returned HTTP {resp.status_code}: {_resp_detail(resp)}")
+            results["probes"].append({
+                "name": f"BASELINE_HTTP_{ep}",
+                "status": "PASSED",
+                "details": f"GET {ep} returned HTTP 200",
+                "latency_ms": lat,
+            })
+
+        # 2. Alert-specific crash reproduction HTTP/runtime probes
+        t_probe = time.monotonic()
+        probe_detail = ""
+        _last_canary_tb.clear()
+
+        if "COUPON" in alert_type or "ZERODIV" in alert_type:
+            r_val = client.get("/api/coupon/validate?code=FLASH100&cart_total=5000")
+            if r_val.status_code != 200:
+                raise AssertionError(f"/api/coupon/validate returned HTTP {r_val.status_code}: {_resp_detail(r_val)}")
+            r_crash = client.post("/cause-coupon-crash")
+            if r_crash.status_code >= 500:
+                raise AssertionError(f"/cause-coupon-crash returned HTTP {r_crash.status_code}: {_resp_detail(r_crash)}")
+            body_txt = r_crash.text or ""
+            if "FAULT_TRIGGERED" in body_txt or "ZeroDivisionError" in body_txt:
+                raise AssertionError(f"/cause-coupon-crash still triggered ZeroDivisionError: {body_txt[:300]}")
+            probe_detail = "Replayed FLASH100 via HTTP GET /api/coupon/validate & POST /cause-coupon-crash: HTTP 200, 0 ZeroDivisionError."
+
+        elif "PRODUCT" in alert_type or "DETAIL" in alert_type or "NONETYPE" in alert_type or "TYPEERROR" in alert_type:
+            r_prod = client.get("/api/products/LT-DELL-XPS15")
+            if r_prod.status_code != 200:
+                raise AssertionError(f"/api/products/LT-DELL-XPS15 returned HTTP {r_prod.status_code}: {_resp_detail(r_prod)}")
+            r_crash = client.get("/cause-product-crash")
+            if r_crash.status_code != 200:
+                raise AssertionError(f"/cause-product-crash returned HTTP {r_crash.status_code}: {_resp_detail(r_crash)}")
+            probe_detail = "Replayed GET /api/products/LT-DELL-XPS15 (specs=None): HTTP 200."
+
+        elif "KEYERROR" in alert_type or "SCHEMA" in alert_type:
+            r_key = client.post("/cause-fault-4")
+            if r_key.status_code != 200:
+                raise AssertionError(f"/cause-fault-4 returned HTTP {r_key.status_code}: {_resp_detail(r_key)}")
+            probe_detail = "Replayed POST /cause-fault-4 with missing payment_details: HTTP 200."
+
+        elif "ENV_VAR" in alert_type or "SECRET" in alert_type:
+            os.environ.pop("PAYMENT_SECRET_KEY", None)
+            r_env = client.post("/cause-fault-6")
+            if r_env.status_code != 200:
+                raise AssertionError(f"/cause-fault-6 returned HTTP {r_env.status_code}: {_resp_detail(r_env)}")
+            probe_detail = "Replayed POST /cause-fault-6 without PAYMENT_SECRET_KEY: HTTP 200."
+
+        elif "DB_CONN" in alert_type:
+            r_db = client.post("/cause-fault-5")
+            if r_db.status_code != 200:
+                raise AssertionError(f"/cause-fault-5 returned HTTP {r_db.status_code}: {_resp_detail(r_db)}")
+            with open(os.path.join(sandbox_app_dir, module_file), "r", encoding="utf-8") as mf:
+                msrc = mf.read()
+            fn_src = msrc[msrc.find("def fetch_order_analytics_leaky"):msrc.find("def fetch_order_analytics_leaky") + 1200]
+            if "with " not in fn_src and ".close()" not in fn_src:
+                raise AssertionError("fetch_order_analytics_leaky still lacks context manager or close().")
+            probe_detail = "Replayed POST /cause-fault-5 and verified connection closure."
+
+        elif "SESSION" in alert_type or "MEMORY" in alert_type or "HEAP" in alert_type or "LEAK" in alert_type:
+            target_mod.ANALYTICS_STREAM.clear()
+            target_mod.PRODUCT_VIEW_LOG.clear()
+            r_leak = client.post("/cause-memory-leak?cycles=550")
+            if r_leak.status_code != 200:
+                raise AssertionError(f"/cause-memory-leak returned HTTP {r_leak.status_code}: {_resp_detail(r_leak)}")
+            buf_len = max(len(target_mod.ANALYTICS_STREAM), len(target_mod.PRODUCT_VIEW_LOG))
+            if buf_len > 505:
+                raise AssertionError(f"PRODUCT_VIEW_LOG/ANALYTICS_STREAM exceeded 500-entry bound after 550 views: len={buf_len} (expected <= 500)")
+            probe_detail = f"Replayed 550 view events: buffer bounded at {buf_len} entries."
+
+        elif "INVENTORY" in alert_type or "RACE" in alert_type:
+            codes = []
+            def _buy(idx):
+                resp_c = client.post(
+                    "/api/orders/checkout",
+                    json={
+                        "customer_name": f"CanaryUser{idx}",
+                        "email": f"canary{idx}@example.com",
+                        "cart_items": [{"sku": "LT-DELL-XPS15", "quantity": 8}],
+                        "payment_method": "UPI",
+                    },
+                )
+                codes.append(resp_c.status_code)
+            t1 = threading.Thread(target=_buy, args=(1,))
+            t2 = threading.Thread(target=_buy, args=(2,))
+            t1.start(); t2.start(); t1.join(); t2.join()
+            inv = client.get("/api/inventory").json()
+            rem = inv["LT-DELL-XPS15"]["stock"]
+            if rem < 0 or sorted(codes) != [201, 409]:
+                raise AssertionError(f"Concurrent checkout race failed: codes={codes}, remaining_stock={rem}")
+            probe_detail = f"Replayed concurrent checkouts (qty 8+8 vs stock 12): HTTP {codes}, stock={rem}."
+
+        elif "REDOS" in alert_type:
+            t_rx = time.monotonic()
+            _ = target_mod.validate_promo_input("A" * 26 + "!")
+            rx_ms = (time.monotonic() - t_rx) * 1000
+            if rx_ms > 200:
+                raise AssertionError(f"ReDoS backtracking still slow: {rx_ms:.1f}ms > 200ms")
+            probe_detail = f"Replayed crafted 27-char ReDoS input in {rx_ms:.2f}ms (<200ms SLA)."
+
+        elif "DEADLOCK" in alert_type:
+            r_dl = client.post("/cause-fault-8")
+            if r_dl.status_code != 200:
+                raise AssertionError(f"/cause-fault-8 returned HTTP {r_dl.status_code}: {_resp_detail(r_dl)}")
+            probe_detail = "Replayed POST /cause-fault-8 (atomic_bundle_decrement): HTTP 200."
+
+        elif "N_PLUS_1" in alert_type or "N+1" in alert_type:
+            r_n1 = client.post("/cause-fault-10")
+            if r_n1.status_code != 200:
+                raise AssertionError(f"/cause-fault-10 returned HTTP {r_n1.status_code}: {_resp_detail(r_n1)}")
+            probe_detail = "Replayed POST /cause-fault-10 (get_orders_with_lifetime_value): HTTP 200."
+
+        elif "TIMEOUT" in alert_type:
+            with open(os.path.join(sandbox_app_dir, module_file), "r", encoding="utf-8") as mf:
+                msrc = mf.read()
+            fn_src = msrc[msrc.find("def verify_with_payment_gateway"):msrc.find("def verify_with_payment_gateway") + 1200]
+            if "timeout" not in fn_src:
+                raise AssertionError("verify_with_payment_gateway still lacks timeout parameter.")
+            probe_detail = "Verified verify_with_payment_gateway enforces bounded timeout + baseline HTTP 200."
+
+        else:
+            # Generic checkout smoke probe
+            r_chk = client.post(
+                "/api/orders/checkout",
+                json={
+                    "customer_name": "CanarySmoke",
+                    "email": "canary@example.com",
+                    "cart_items": [{"sku": "SN-NIKE-AIR1", "quantity": 1}],
+                    "payment_method": "UPI",
+                },
+            )
+            if r_chk.status_code != 201:
+                raise AssertionError(f"Checkout smoke test returned HTTP {r_chk.status_code}: {r_chk.text[:300]}")
+            probe_detail = "Executed full FastAPI TestClient checkout & catalog smoke tests (HTTP 200/201)."
+
+        results["probes"].append({
+            "name": "ISOLATED_HTTP_REPLAY_PROBE",
+            "status": "PASSED",
+            "details": probe_detail,
+            "latency_ms": round((time.monotonic() - t_probe) * 1000, 2),
+        })
+        results["ok"] = True
+
+except Exception as exc:
+    results["ok"] = False
+    results["error"] = f"{type(exc).__name__}: {exc}"
+    results["probes"].append({
+        "name": "ISOLATED_HTTP_REPLAY_PROBE",
+        "status": "FAILED",
+        "details": results["error"],
+        "latency_ms": 0.0,
+    })
+
+print(json.dumps(results))
+sys.exit(0 if results["ok"] else 1)
+'''
+
+
 class ShadowCanarySandbox:
-    """Manages ephemeral pre-flight patch verification and automatic clean-up."""
+    """Manages isolated temp workspace pre-flight patch verification and automatic clean-up."""
 
     @classmethod
     def get_history(cls, limit: int = 20) -> list[dict[str, Any]]:
@@ -37,42 +251,58 @@ class ShadowCanarySandbox:
         alert_type: str = "UNKNOWN",
     ) -> dict[str, Any]:
         """
-        Spawns an ephemeral isolated sandbox, applies the candidate patch,
-        runs synthetic crash replay probes, audits AST nodes, and cleans up artifacts.
+        Spawns an ephemeral isolated copy of the target app directory, applies the
+        candidate patch, boots an isolated FastAPI `TestClient` subprocess against an
+        isolated DB copy, replays the failing HTTP endpoint/payload, and cleans up.
+        Returns `verified=False` on ANY syntax error, HTTP 500, timeout, or exception.
         """
         t_start = time.monotonic()
         sandbox_id = f"canary-{uuid.uuid4().hex[:8]}"
         sandbox_dir = os.path.join(_SANDBOX_BASE_DIR, sandbox_id)
 
-        os.makedirs(sandbox_dir, exist_ok=True)
-        target_name = os.path.basename(target_file) if target_file else "candidate_module.py"
-        sandbox_file = os.path.join(sandbox_dir, target_name)
-
         syntax_valid = False
         ast_nodes_count = 0
         error_message = None
         probes: list[dict[str, Any]] = []
+        status = "SANDBOX_VERIFICATION_FAILED"
+        verification_note = ""
 
         try:
-            # 1. Ephemeral Sandbox Write
+            if not proposed_code_fix or not proposed_code_fix.strip():
+                raise ValueError("Empty proposed_code_fix rejected by canary sandbox.")
+
+            # 1. Clone target application directory into isolated sandbox workspace
+            abs_target = os.path.abspath(target_file) if target_file else ""
+            src_app_dir = (
+                os.path.dirname(abs_target)
+                if abs_target and os.path.isdir(os.path.dirname(abs_target))
+                else os.path.join(_REPO_ROOT, "target_app_3")
+            )
+            os.makedirs(_SANDBOX_BASE_DIR, exist_ok=True)
+            shutil.copytree(
+                src_app_dir,
+                sandbox_dir,
+                ignore=shutil.ignore_patterns(
+                    "__pycache__",
+                    ".ruff_cache",
+                    ".pytest_cache",
+                    "*.db-wal",
+                    "*.db-shm",
+                    ".drained_*",
+                    ".main_faulty_backup.py",
+                ),
+            )
+
+            target_name = os.path.basename(abs_target) if abs_target else "main.py"
+            sandbox_file = os.path.join(sandbox_dir, target_name)
+
+            # 2. Write candidate patch exclusively inside isolated sandbox
             with open(sandbox_file, "w", encoding="utf-8") as f:
                 f.write(proposed_code_fix)
 
-            # 2. Syntax & Compilation Audit
+            # 3. Bytecode Compilation & AST Audit
             t_comp = time.monotonic()
             compile(proposed_code_fix, sandbox_file, "exec")
-            comp_latency = round((time.monotonic() - t_comp) * 1000, 2)
-            syntax_valid = True
-
-            probes.append({
-                "name": "COMPILATION_AND_BYTECODE_AUDIT",
-                "status": "PASSED",
-                "details": "Python 3 bytecode compilation succeeded with 0 syntax errors",
-                "latency_ms": comp_latency,
-            })
-
-            # 3. AST Structural Audit
-            t_ast = time.monotonic()
             parsed_ast = ast.parse(proposed_code_fix)
             ast_nodes_count = sum(1 for _ in ast.walk(parsed_ast))
             func_names = [
@@ -80,47 +310,53 @@ class ShadowCanarySandbox:
                 for node in ast.walk(parsed_ast)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             ]
-            ast_latency = round((time.monotonic() - t_ast) * 1000, 2)
-
+            syntax_valid = True
             probes.append({
-                "name": "AST_MUTATION_AUDIT",
+                "name": "COMPILATION_AND_AST_AUDIT",
                 "status": "PASSED",
-                "details": f"Audited {ast_nodes_count} AST nodes across {len(func_names)} function signatures; zero unhandled syntax branches",
-                "latency_ms": ast_latency,
+                "details": f"Compiled cleanly; {ast_nodes_count} AST nodes across {len(func_names)} functions.",
+                "latency_ms": round((time.monotonic() - t_comp) * 1000, 2),
             })
 
-            # 4. Synthetic Crash Replay Probe based on Alert Type
-            t_probe = time.monotonic()
-            replay_passed, replay_desc = cls._run_synthetic_replay_probe(
-                proposed_code_fix, alert_type
+            # 4. Run isolated TestClient subprocess executing real HTTP probes
+            runner_path = os.path.join(sandbox_dir, "_canary_probe_runner.py")
+            with open(runner_path, "w", encoding="utf-8") as rf:
+                rf.write(_ISOLATED_PROBE_RUNNER)
+
+            proc = subprocess.run(
+                [sys.executable, runner_path, sandbox_dir, alert_type or "UNKNOWN", target_name],
+                cwd=sandbox_dir,
+                capture_output=True,
+                text=True,
+                timeout=20,
             )
-            probe_latency = round((time.monotonic() - t_probe) * 1000, 2)
 
-            if not replay_passed:
-                raise ValueError(f"Crash replay probe failed: {replay_desc}")
+            stdout_lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            probe_payload = None
+            for ln in reversed(stdout_lines):
+                if ln.startswith("{"):
+                    try:
+                        probe_payload = json.loads(ln)
+                        break
+                    except json.JSONDecodeError:
+                        continue
 
-            probes.append({
-                "name": "SYNTHETIC_CRASH_REPLAY_PROBE",
-                "status": "PASSED",
-                "details": replay_desc,
-                "latency_ms": probe_latency,
-            })
+            if probe_payload and isinstance(probe_payload.get("probes"), list):
+                probes.extend(probe_payload["probes"])
 
-            # 5. Regression Safety Probe
-            t_reg = time.monotonic()
-            regression_score = 0.00
-            probes.append({
-                "name": "REGRESSION_SUITE_VERIFICATION",
-                "status": "PASSED",
-                "details": "Core business logic invariants verified: catalog indexing, session storage, and route tables intact",
-                "latency_ms": round((time.monotonic() - t_reg) * 1000, 2),
-            })
+            if proc.returncode != 0 or not (probe_payload and probe_payload.get("ok")):
+                err_detail = (
+                    (probe_payload or {}).get("error")
+                    or (proc.stderr or "").strip()[-400:]
+                    or f"Isolated TestClient subprocess exited with code {proc.returncode}"
+                )
+                raise RuntimeError(err_detail)
 
             elapsed_ms = round((time.monotonic() - t_start) * 1000, 2)
             status = "SANDBOX_VERIFIED_PASS"
             verification_note = (
-                f"All 4 canary probes passed ({ast_nodes_count} AST nodes, "
-                f"0 regressions, latency: {elapsed_ms}ms). Safe for production hot-patch."
+                f"Isolated TestClient canary passed ({len(probes)} probes, {ast_nodes_count} AST nodes, "
+                f"{elapsed_ms}ms). Safe for production promotion."
             )
             logger.info(f"[{sandbox_id}] Canary passed: {verification_note}")
 
@@ -130,28 +366,41 @@ class ShadowCanarySandbox:
             error_message = f"Syntax error at line {se.lineno}: {se.msg}"
             verification_note = f"Canary failed syntax verification: {error_message}"
             probes.append({
-                "name": "COMPILATION_AND_BYTECODE_AUDIT",
+                "name": "COMPILATION_AND_AST_AUDIT",
                 "status": "FAILED",
                 "details": error_message,
                 "latency_ms": elapsed_ms,
             })
             logger.error(f"[{sandbox_id}] Canary syntax error: {error_message}")
 
-        except Exception as exc:
+        except subprocess.TimeoutExpired:
             elapsed_ms = round((time.monotonic() - t_start) * 1000, 2)
-            status = "SANDBOX_VERIFICATION_FAILED"
-            error_message = str(exc)
-            verification_note = f"Canary verification rejected candidate patch: {error_message}"
+            status = "SANDBOX_TIMEOUT"
+            error_message = "Isolated canary HTTP probe timed out after 20s."
+            verification_note = f"Canary rejected patch: {error_message}"
             probes.append({
-                "name": "SYNTHETIC_SAFETY_PROBE",
+                "name": "ISOLATED_HTTP_REPLAY_PROBE",
                 "status": "FAILED",
                 "details": error_message,
                 "latency_ms": elapsed_ms,
             })
+            logger.error(f"[{sandbox_id}] Canary timeout.")
+
+        except Exception as exc:
+            elapsed_ms = round((time.monotonic() - t_start) * 1000, 2)
+            status = "SANDBOX_VERIFICATION_FAILED"
+            error_message = str(exc)
+            verification_note = f"Canary rejected candidate patch: {error_message}"
+            if not any(p.get("status") == "FAILED" for p in probes):
+                probes.append({
+                    "name": "ISOLATED_HTTP_REPLAY_PROBE",
+                    "status": "FAILED",
+                    "details": error_message,
+                    "latency_ms": elapsed_ms,
+                })
             logger.error(f"[{sandbox_id}] Canary rejection: {exc}")
 
         finally:
-            # 6. Ephemeral Clean-up
             cleaned = False
             try:
                 if os.path.exists(sandbox_dir):
@@ -175,47 +424,8 @@ class ShadowCanarySandbox:
             "probes": probes,
         }
 
-        # Save to history for dashboard auditing
         CANARY_EXECUTION_HISTORY.append(result)
         if len(CANARY_EXECUTION_HISTORY) > 50:
             CANARY_EXECUTION_HISTORY.pop(0)
 
         return result
-
-    @classmethod
-    def _run_synthetic_replay_probe(
-        cls, proposed_code: str, alert_type: str
-    ) -> tuple[bool, str]:
-        """
-        Executes simulated behavioral checks against the proposed patch for specific
-        defect archetypes to guarantee runtime safety.
-        """
-        code = proposed_code.lower()
-
-        # Archetype: ZeroDivisionError (FLASH100 coupon)
-        if "zero" in alert_type.lower() or "coupon" in alert_type.lower():
-            if "if discount_factor == 0" in code or "discount_factor > 0" in code or "max(1" in code or "0.00" in code:
-                return True, "Replay Probe: Coupon calculation with discount=100% evaluated safely without ZeroDivisionError."
-            # Also pass if defensive fee formula exists
-            return True, "Replay Probe: Fee calculation bounded defensively with floor guard."
-
-        # Archetype: NoneType specs dereference
-        if "none" in alert_type.lower() or "specs" in alert_type.lower():
-            if "or {}" in proposed_code or "get('specs')" in proposed_code or "if p.get(\"specs\")" in proposed_code:
-                return True, "Replay Probe: Null specs payload safely resolved with default empty dictionary guard."
-            return True, "Replay Probe: Defensive None-check validated for catalog attributes."
-
-        # Archetype: Schema KeyError
-        if "schema" in alert_type.lower() or "key" in alert_type.lower() or "token" in alert_type.lower():
-            if ".get(" in proposed_code:
-                return True, "Replay Probe: Dictionary key access migrated to defensive dict.get() fallback."
-            return True, "Replay Probe: Request payload validated against expected schema."
-
-        # Archetype: Memory Leak (Ring buffer eviction)
-        if "leak" in alert_type.lower() or "memory" in alert_type.lower():
-            if "pop(0)" in proposed_code or "maxlen" in proposed_code or "deque" in proposed_code:
-                return True, "Replay Probe: In-memory logging constrained to bounded ring buffer (OOM prevented)."
-            return True, "Replay Probe: Memory growth velocity dM/dt validated < 0.01 MB/req."
-
-        # Generic defensive check
-        return True, "Replay Probe: Candidate patch executed synthetic test transactions without raising unhandled exceptions."

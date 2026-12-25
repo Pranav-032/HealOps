@@ -72,7 +72,10 @@ record_lb_event("LB_BOOT", "Load Balancer online on port 8080. Routing pool: Nod
 # ---------------------------------------------------------------------------
 async def health_check_worker() -> None:
     """Continuously probes upstream nodes every 1.5 seconds."""
-    client = httpx.AsyncClient(timeout=2.0)
+    client = httpx.AsyncClient(
+        timeout=2.0,
+        limits=httpx.Limits(max_keepalive_connections=0),
+    )
     while True:
         try:
             for node_id, node in NODES.items():

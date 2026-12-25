@@ -12,7 +12,7 @@ from typing import Any
 logger = logging.getLogger("healops.db_query_optimizer")
 
 _DEFAULT_DB_PATH = os.path.normpath(
-    os.path.join(os.path.dirname(__file__), "..", "target_app_3", "store.db")
+    os.path.join(os.path.dirname(__file__), "..", "target_app_3", "shopstream.db")
 )
 
 

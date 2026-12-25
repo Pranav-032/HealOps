@@ -34,9 +34,10 @@ from typing import Any
 
 import requests
 import uvicorn
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, status
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 from pydantic import BaseModel, Field
 
 # ─────────────────────────────────────────────
@@ -261,6 +262,7 @@ COUPONS: dict[str, dict[str, Any]] = {
     "WELCOME10": {"type": "percentage", "value": 10,   "discount_factor": 10,  "min_order": 5000},
     "FLAT500":   {"type": "flat",       "value": 500,  "discount_factor": 500, "min_order": 2000},
     "TECH15":    {"type": "percentage", "value": 15,   "discount_factor": 15,  "min_order": 10000},
+    "SAVE50":    {"type": "percentage", "value": 18,   "discount_factor": 18,  "min_order": 500},
     # ── FAULT 1 SEED ── discount_factor intentionally 0 (division by zero) ──
     "FLASH100":  {"type": "flash",      "value": 100,  "discount_factor": 0,   "min_order": 1000},
     "ZEROFEES":  {"type": "flash",      "value": 100,  "discount_factor": 0,   "min_order": 500},
@@ -284,13 +286,95 @@ PRODUCT_VIEW_LOG = ANALYTICS_STREAM           # Backward-compat alias
 # ─────────────────────────────────────────────
 
 def _db_connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=10000;")
     return conn
 
 
+def _row_to_product(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "sku": row["sku"],
+        "name": row["name"],
+        "category": row["category"],
+        "price_inr": row["price_inr"],
+        "price_usd": row["price_usd"],
+        "stock": row["stock"],
+        "rating": row["rating"],
+        "review_count": row["review_count"],
+        "brand": row["brand"],
+        "specs_summary": row["specs_summary"],
+        "specs": json.loads(row["specs_json"]) if row["specs_json"] else None,
+        "badge": row["badge"],
+        "image": row["image"],
+    }
+
+
+def _seed_inventory(conn: sqlite3.Connection, replace: bool = False) -> None:
+    sql = (
+        """INSERT OR REPLACE INTO inventory
+           (sku, name, category, price_inr, price_usd, stock, rating, review_count,
+            brand, specs_summary, specs_json, badge, image)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+        if replace
+        else """INSERT OR IGNORE INTO inventory
+                (sku, name, category, price_inr, price_usd, stock, rating, review_count,
+                 brand, specs_summary, specs_json, badge, image)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+    )
+    for p in CATALOG:
+        specs_json = json.dumps(p["specs"]) if p.get("specs") is not None else None
+        conn.execute(
+            sql,
+            (
+                p["sku"],
+                p["name"],
+                p["category"],
+                p["price_inr"],
+                p["price_usd"],
+                p["stock"],
+                p["rating"],
+                p["review_count"],
+                p["brand"],
+                p.get("specs_summary", ""),
+                specs_json,
+                p.get("badge", ""),
+                p.get("image", ""),
+            ),
+        )
+
+
+def _get_all_products_db() -> list[dict[str, Any]]:
+    conn = _db_connect()
+    try:
+        rows = conn.execute("SELECT * FROM inventory ORDER BY rowid ASC").fetchall()
+        return [_row_to_product(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def _get_product_db(sku: str) -> dict[str, Any] | None:
+    conn = _db_connect()
+    try:
+        row = conn.execute("SELECT * FROM inventory WHERE sku = ?", (sku,)).fetchone()
+        return _row_to_product(row) if row else None
+    finally:
+        conn.close()
+
+
+def _get_stock_map_db() -> dict[str, int]:
+    conn = _db_connect()
+    try:
+        rows = conn.execute("SELECT sku, stock FROM inventory").fetchall()
+        return {r["sku"]: r["stock"] for r in rows}
+    finally:
+        conn.close()
+
+
 def _init_db() -> None:
-    with _db_connect() as conn:
+    conn = _db_connect()
+    try:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS orders (
                 order_id        TEXT PRIMARY KEY,
@@ -306,6 +390,21 @@ def _init_db() -> None:
                 status          TEXT NOT NULL DEFAULT 'CONFIRMED',
                 created_at      TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS inventory (
+                sku             TEXT PRIMARY KEY,
+                name            TEXT NOT NULL,
+                category        TEXT NOT NULL,
+                price_inr       REAL NOT NULL,
+                price_usd       REAL NOT NULL,
+                stock           INTEGER NOT NULL,
+                rating          REAL NOT NULL,
+                review_count    INTEGER NOT NULL,
+                brand           TEXT NOT NULL,
+                specs_summary   TEXT,
+                specs_json      TEXT,
+                badge           TEXT,
+                image           TEXT
+            );
             CREATE TABLE IF NOT EXISTS inventory_log (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 sku             TEXT NOT NULL,
@@ -314,8 +413,11 @@ def _init_db() -> None:
                 logged_at       TEXT NOT NULL
             );
         """)
+        _seed_inventory(conn, replace=False)
         conn.commit()
-    logger.info(f"[DB] Orders database initialized at: {DB_PATH}")
+    finally:
+        conn.close()
+    logger.info(f"[DB] Orders & inventory database (WAL) initialized at: {DB_PATH}")
 
 
 # ─────────────────────────────────────────────
@@ -343,10 +445,10 @@ class CheckoutRequest(BaseModel):
 # ─────────────────────────────────────────────
 
 def compute_subtotal(cart_items: list[CartItem]) -> float:
-    """Sums up the order subtotal from the authoritative INVENTORY prices."""
+    """Sums up the order subtotal from the authoritative SQLite inventory prices."""
     total = 0.0
     for item in cart_items:
-        product = INVENTORY.get(item.sku)
+        product = _get_product_db(item.sku)
         if not product:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -387,9 +489,6 @@ def calculate_discount(cart_total: float, coupon_code: str | None) -> float:
     discount_multiplier = coupon.get("discount_factor", 0)
 
     # ══ BUG LINE — ZeroDivisionError when discount_factor == 0 ══════════
-    # AUTO-FIXED BY HEALOPS: Guard against ZeroDivisionError (Archetype #3)
-    if discount_multiplier == 0:
-        return 0.0
     fee_adjustment = cart_total / discount_multiplier           # ← FAULT 1
     # ════════════════════════════════════════════════════════════════════
 
@@ -406,53 +505,46 @@ def calculate_discount(cart_total: float, coupon_code: str | None) -> float:
 
 def stock_update_unsafe(cart_items: list[CartItem], order_id: str) -> None:
     """
-    Deducts purchased quantities from the in-memory INVENTORY.
-
-    ╔══════════════════════════════════════════════════════════════════════╗
-    ║  FAULT 2 — INVENTORY_RACE (Read-Modify-Write without a lock)        ║
-    ║                                                                      ║
-    ║  Pattern:                                                            ║
-    ║    current_stock = INVENTORY[sku]["stock"]    ← read                ║
-    ║    new_stock     = current_stock - qty        ← modify (local)      ║
-    ║    INVENTORY[sku]["stock"] = new_stock        ← write               ║
-    ║                                                                      ║
-    ║  Under concurrent POST /api/orders/checkout requests, two threads   ║
-    ║  can both read the same current_stock (e.g., 1) before either       ║
-    ║  writes back. Both compute new_stock = 0 and both "succeed".        ║
-    ║  The item is effectively sold twice; stock becomes 0 (or goes       ║
-    ║  negative on a third race), and subsequent orders for in-stock      ║
-    ║  items are silently corrupted.                                       ║
-    ║                                                                      ║
-    ║  No threading.Lock, no DB transaction guard, no CAS pattern.        ║
-    ╚══════════════════════════════════════════════════════════════════════╝
+    Atomically deducts purchased quantities from the shared SQLite `inventory` table
+    using `BEGIN IMMEDIATE` and conditional `UPDATE ... WHERE stock >= ?` so concurrent
+    requests across Node A (:8082) and Node B (:8084) stay synchronized and never oversell.
     """
-    with _db_connect() as conn:
+    conn = _db_connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         for item in cart_items:
             sku = item.sku
-            if sku not in INVENTORY:
+            row = conn.execute(
+                "SELECT stock FROM inventory WHERE sku = ?",
+                (sku,),
+            ).fetchone()
+            if not row:
                 continue
 
-            # ══ BUG — no lock; concurrent reads see stale stock value ═══
-            current_stock = INVENTORY[sku]["stock"]                # ← read
-            new_stock     = current_stock - item.quantity          # ← local modify
-
-            # Stock-check is performed AFTER the deduction decision —
-            # still racing: both threads may pass this guard simultaneously
-            if new_stock < 0:
+            cursor = conn.execute(
+                "UPDATE inventory SET stock = stock - ? WHERE sku = ? AND stock >= ?",
+                (item.quantity, sku, item.quantity),
+            )
+            if cursor.rowcount == 0:
+                conn.rollback()
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"Insufficient stock for SKU '{sku}'. "
-                           f"Available: {current_stock}, Requested: {item.quantity}.",
+                           f"Available: {row['stock']}, Requested: {item.quantity}.",
                 )
-
-            INVENTORY[sku]["stock"] = new_stock                    # ← write (FAULT 2)
-            # ════════════════════════════════════════════════════════════
 
             conn.execute(
                 "INSERT INTO inventory_log (sku, qty_delta, order_id, logged_at) VALUES (?,?,?,?)",
                 (sku, -item.quantity, order_id, datetime.now(timezone.utc).isoformat()),
             )
         conn.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def log_product_view(request: Request, products: list[dict]) -> None:
@@ -473,14 +565,15 @@ def log_product_view(request: Request, products: list[dict]) -> None:
     ║  or periodic eviction, neither of which is present here.            ║
     ╚══════════════════════════════════════════════════════════════════════╝
     """
+    stock_map = _get_stock_map_db()
     # ══ BUG — unbounded append; no maxlen / eviction ════════════════════
-    ANALYTICS_STREAM.append({                                      # ← FAULT 3
+    PRODUCT_VIEW_LOG.append({                                      # ← FAULT 3
         "timestamp":    datetime.now(timezone.utc).isoformat(),
         "client_ip":    request.client.host if request.client else "unknown",
         "user_agent":   request.headers.get("user-agent", ""),
         "product_count": len(products),
         "catalog_snapshot": [                    # ← each entry ~4 KB serialised
-            {"sku": p["sku"], "stock": INVENTORY.get(p["sku"], {}).get("stock", 0)}
+            {"sku": p["sku"], "stock": stock_map.get(p["sku"], p.get("stock", 0))}
             for p in products
         ],
         "request_id":   uuid.uuid4().hex,
@@ -748,7 +841,7 @@ def dispatch_healops_alert(
     """
     payload = {
         "alert_id":       f"alt-{uuid.uuid4().hex[:8]}",
-        "container_id":   "target_app_3_local",
+        "container_id":   f"target_app_3_{PORT}",
         "service_name":   SERVICE_NAME,
         "source_service": SERVICE_NAME,
         "alert_type":     alert_type,
@@ -773,21 +866,62 @@ def dispatch_healops_alert(
 # FastAPI application
 # ─────────────────────────────────────────────
 
+async def _watch_self_reload(boot_digest: str) -> None:
+    """Ensures Windows Uvicorn workers reload promptly when main.py changes on disk."""
+    import asyncio
+    import hashlib
+    import signal
+
+    file_path = os.path.abspath(__file__)
+    while True:
+        await asyncio.sleep(0.4)
+        try:
+            with open(file_path, "rb") as f:
+                cur_digest = hashlib.sha256(f.read()).hexdigest()
+            if cur_digest != boot_digest:
+                await asyncio.sleep(0.6)
+                logger.info(f"[SelfReload:{PORT}] Detected main.py digest change; exiting worker for clean reload.")
+                signal.raise_signal(signal.SIGINT)
+                await asyncio.sleep(2.5)
+                os._exit(0)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    import asyncio
+    import hashlib
+    import shutil
+
     _init_db()
     # Save faulty code backup on FIRST boot (used by reset engine)
-    import shutil
     if not os.path.exists(_FAULTY_BACKUP):
         shutil.copy2(__file__, _FAULTY_BACKUP)
         logger.info(f"[Reset Engine] Faulty code backup saved → {_FAULTY_BACKUP}")
     logger.info("═" * 60)
-    logger.info("  ShopStream E-Commerce Storefront  |  port 8082")
-    logger.info("  HealOps target_app_3  —  3 faults embedded")
+    logger.info(f"  ShopStream E-Commerce Storefront  |  port {PORT}")
+    logger.info("  HealOps target_app_3  —  11 faults embedded")
     logger.info("  Reset backup: %s", _FAULTY_BACKUP)
     logger.info("═" * 60)
-    yield
-    logger.info("ShopStream shutting down.")
+
+    reload_task = None
+    if PORT in (8082, 8084) and os.environ.get("SHOPSTREAM_WATCH_RELOAD", "1") == "1":
+        try:
+            with open(os.path.abspath(__file__), "rb") as f:
+                boot_digest = hashlib.sha256(f.read()).hexdigest()
+            reload_task = asyncio.create_task(_watch_self_reload(boot_digest))
+        except Exception as e:
+            logger.debug(f"[SelfReload:{PORT}] Watcher init skipped: {e}")
+
+    try:
+        yield
+    finally:
+        if reload_task is not None:
+            reload_task.cancel()
+        logger.info("ShopStream shutting down.")
 
 
 app = FastAPI(
@@ -1363,7 +1497,7 @@ STOREFRONT_HTML = r"""<!DOCTYPE html>
           Concurrent checkout reads same stock without DB lock, overselling inventory below zero into negative quantities.
         </p>
       </div>
-      <button onclick="triggerFault('/cause-fault-8', 'Inventory Race (FAULT 2)')" class="mt-3.5 w-full py-2 px-3 rounded-lg bg-amber-600/20 hover:bg-amber-600 text-amber-200 hover:text-white font-bold text-xs border border-amber-500/30 hover:border-amber-500 transition flex items-center justify-center gap-2 cursor-pointer">
+      <button onclick="triggerFault('/cause-fault-2', 'Inventory Race (FAULT 2)')" class="mt-3.5 w-full py-2 px-3 rounded-lg bg-amber-600/20 hover:bg-amber-600 text-amber-200 hover:text-white font-bold text-xs border border-amber-500/30 hover:border-amber-500 transition flex items-center justify-center gap-2 cursor-pointer">
         <span>⚡ Fire Trigger</span>
       </button>
     </div>
@@ -2033,25 +2167,42 @@ function closeCheckout() {
 async function submitCheckout(e) {
   e.preventDefault();
   const btn = document.getElementById('checkout-submit-btn');
+  const errBox = document.getElementById('checkout-error');
+  if (errBox) errBox.classList.add('hidden');
   btn.disabled = true;
   btn.textContent = 'Processing Order with Bank...';
 
-  const { items, total } = getCartTotals();
+  const selectedRadio = document.querySelector('input[name="payment"]:checked');
+  const paymentMethod = selectedRadio && selectedRadio.value === 'upi' ? 'UPI' : 'CARD';
+  const payloadBody = {
+    customer_name: 'SRE Reliability Engineer',
+    email: 'sre@healops.io',
+    cart_items: Object.keys(cart).map(k => ({
+      sku: k,
+      quantity: cart[k].quantity,
+      name: cart[k].product?.name || '',
+      price_inr: cart[k].product?.price_inr || 0,
+    })),
+    coupon_code: appliedCoupon || null,
+    payment_method: paymentMethod,
+    payment_payload: paymentMethod === 'CARD'
+      ? { payment_details: { token: 'tok_visa_4022', cvv: '424', expiry: '12/28' } }
+      : null,
+  };
+
   try {
     const res = await fetch('/api/orders/checkout', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        customer: 'SRE Reliability Engineer',
-        items: Object.keys(cart).map(k => ({ sku: k, qty: cart[k].quantity })),
-        payment_method: 'credit_card',
-      }),
+      body: JSON.stringify(payloadBody),
     });
 
     if (!res.ok) {
-      const err = await res.json();
-      document.getElementById('checkout-error').classList.remove('hidden');
-      document.getElementById('checkout-error').textContent = `Checkout Failed: ${err.detail || 'Server Fault'}`;
+      const err = await res.json().catch(() => ({}));
+      if (errBox) {
+        errBox.classList.remove('hidden');
+        errBox.textContent = `Checkout Failed: ${typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail || 'Server Fault')}`;
+      }
       btn.disabled = false;
       btn.textContent = 'Place Your Order and Pay';
       return;
@@ -2059,7 +2210,12 @@ async function submitCheckout(e) {
 
     closeCheckout();
     cart = {};
+    appliedCoupon = null;
+    appliedDiscount = 0;
     renderCart();
+    fetchProducts();
+    btn.disabled = false;
+    btn.textContent = 'Place Your Order and Pay';
     showToast('🎉 Order Placed Successfully! Prime Delivery in progress.', 'success');
     if (typeof confetti === 'function') {
       confetti({ particleCount: 90, spread: 70, origin: { y: 0.6 } });
@@ -2273,11 +2429,42 @@ def is_node_drained() -> bool:
     return IS_DRAINED or os.path.exists(drained_flag_file)
 
 
+# ─────────────────────────────────────────────
+# Prometheus Telemetry Metrics
+# ─────────────────────────────────────────────
+SHOPSTREAM_REGISTRY = CollectorRegistry()
+SHOPSTREAM_HTTP_REQUESTS = Counter(
+    "shopstream_http_requests_total",
+    "Total HTTP requests served by ShopStream",
+    ["method", "endpoint", "status_code", "port"],
+    registry=SHOPSTREAM_REGISTRY,
+)
+SHOPSTREAM_HTTP_5XX = Counter(
+    "shopstream_http_5xx_total",
+    "Total HTTP 5xx server errors",
+    ["endpoint", "port"],
+    registry=SHOPSTREAM_REGISTRY,
+)
+SHOPSTREAM_LATENCY = Histogram(
+    "shopstream_http_request_duration_seconds",
+    "HTTP request duration in seconds",
+    ["endpoint", "port"],
+    registry=SHOPSTREAM_REGISTRY,
+)
+SHOPSTREAM_VIEW_LOG_GAUGE = Gauge(
+    "shopstream_view_log_entries",
+    "Current number of entries in PRODUCT_VIEW_LOG",
+    ["port"],
+    registry=SHOPSTREAM_REGISTRY,
+)
+
+
 @app.middleware("http")
 async def drain_enforcement_middleware(request: Request, call_next):
+    t_req = time.monotonic()
+    path = request.url.path
     if is_node_drained():
-        path = request.url.path
-        if not path.startswith("/api/drain") and not path.startswith("/api/undrain"):
+        if not path.startswith("/api/drain") and not path.startswith("/api/undrain") and path != "/metrics":
             if path == "/health":
                 return JSONResponse(
                     {"status": "DRAINED", "service": SERVICE_NAME, "port": PORT, "message": "Node is quarantined by SRE operator"},
@@ -2290,7 +2477,27 @@ async def drain_enforcement_middleware(request: Request, call_next):
                 {"status": "DRAINED", "service": SERVICE_NAME, "port": PORT, "message": f"Node on port {PORT} is drained and quarantined by SRE operator"},
                 status_code=503
             )
-    return await call_next(request)
+    response = await call_next(request)
+    if path != "/metrics":
+        elapsed = time.monotonic() - t_req
+        SHOPSTREAM_HTTP_REQUESTS.labels(
+            method=request.method,
+            endpoint=path,
+            status_code=str(response.status_code),
+            port=str(PORT),
+        ).inc()
+        SHOPSTREAM_LATENCY.labels(endpoint=path, port=str(PORT)).observe(elapsed)
+        if response.status_code >= 500:
+            SHOPSTREAM_HTTP_5XX.labels(endpoint=path, port=str(PORT)).inc()
+        SHOPSTREAM_VIEW_LOG_GAUGE.labels(port=str(PORT)).set(len(PRODUCT_VIEW_LOG))
+    return response
+
+
+@app.get("/metrics")
+def prometheus_metrics():
+    """Prometheus scrape endpoint exposing live ShopStream telemetry."""
+    SHOPSTREAM_VIEW_LOG_GAUGE.labels(port=str(PORT)).set(len(PRODUCT_VIEW_LOG))
+    return Response(content=generate_latest(SHOPSTREAM_REGISTRY), media_type=CONTENT_TYPE_LATEST)
 
 
 # API Routes
@@ -2349,11 +2556,16 @@ def health():
             {"status": "DRAINED", "service": SERVICE_NAME, "port": PORT, "message": "Node is quarantined by SRE operator"},
             status_code=503
         )
+    conn = _db_connect()
+    try:
+        total_orders = conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+    finally:
+        conn.close()
     return {
         "status": "healthy",
         "service": SERVICE_NAME,
         "port": PORT,
-        "total_orders": _db_connect().execute("SELECT COUNT(*) FROM orders").fetchone()[0],
+        "total_orders": total_orders,
         "view_log_size": len(PRODUCT_VIEW_LOG),
         "faults_embedded": [
             "FAULT_1_COUPON_ZERODIV", "FAULT_2_INVENTORY_RACE", "FAULT_3_SESSION_LEAK",
@@ -2371,7 +2583,7 @@ async def list_products(request: Request, category: str | None = None):
     FAULT 3 (SESSION_LEAK) is triggered here: every request appends to
     the global PRODUCT_VIEW_LOG list without eviction.
     """
-    products = list(INVENTORY.values())
+    products = _get_all_products_db()
     if category:
         products = [p for p in products if p["category"] == category]
 
@@ -2396,16 +2608,13 @@ async def get_product_detail(sku: str, background_tasks: BackgroundTasks):
     ║  The endpoint crashes with HTTP 500, breaking product modals.        ║
     ╚══════════════════════════════════════════════════════════════════════╝
     """
-    product = INVENTORY.get(sku)
+    product = _get_product_db(sku)
     if not product:
         raise HTTPException(status_code=404, detail=f"Product SKU '{sku}' not found in catalog.")
 
     try:
         # ══ BUG LINE — TypeError: 'NoneType' object is not subscriptable ══════
-        # AUTO-FIXED BY HEALOPS: Guard against NoneType specs (Archetype #7)
-        specs = product.get("specs") or {}
-        dimensions = specs.get("dimensions") if isinstance(specs, dict) else {}
-        specs_depth = dimensions.get("depth", "N/A") if isinstance(dimensions, dict) else "N/A"
+        specs_depth = product["specs"]["dimensions"]["depth"]          # ← FAULT 11
         # ════════════════════════════════════════════════════════════════════
     except (TypeError, KeyError):
         tb = traceback.format_exc()
@@ -2806,8 +3015,8 @@ def get_legacy_ai_recommendations():
 
 @app.get("/api/inventory")
 def get_inventory():
-    """Returns live inventory stock levels."""
-    return {sku: {"name": p["name"], "stock": p["stock"]} for sku, p in INVENTORY.items()}
+    """Returns live inventory stock levels from shared SQLite inventory."""
+    return {p["sku"]: {"name": p["name"], "stock": p["stock"]} for p in _get_all_products_db()}
 
 
 @app.get("/api/diagnostics/memory-leak")
@@ -2879,43 +3088,90 @@ async def cause_coupon_crash(background_tasks: BackgroundTasks):
 
 @app.post("/api/demo/reset")
 @app.post("/api/reset-codebase")
-async def demo_reset():
+async def demo_reset(from_peer: bool = False):
     """
-    Resets target_app_3 codebase back to the initial faulty state from _FAULTY_BACKUP,
-    clears memory/orders, and notifies Module 4 Gateway to clear all active alerts.
+    Resets target_app_3 codebase back to the initial faulty state from _FAULTY_BACKUP
+    atomically (`tempfile` + `os.replace()`), clears memory/orders, notifies Module 4
+    Gateway to clear all active alerts, and synchronizes reset state to the peer node.
     """
-    import shutil
-    restored = False
-    if os.path.exists(_FAULTY_BACKUP):
-        try:
-            shutil.copy2(_FAULTY_BACKUP, __file__)
-            restored = True
-            logger.info(f"[Reset Engine] Codebase restored from {_FAULTY_BACKUP}")
-        except Exception as e:
-            logger.error(f"[Reset Engine] Failed to restore backup: {e}")
+    import tempfile
 
     global INVENTORY
     ANALYTICS_STREAM.clear()
+    PRODUCT_VIEW_LOG.clear()
     INVENTORY = {p["sku"]: dict(p) for p in CATALOG}
 
-    try:
-        with _db_connect() as conn:
-            conn.execute("DELETE FROM orders")
-            conn.commit()
-    except Exception as e:
-        logger.warning(f"[Reset Engine] SQLite order reset warning: {e}")
+    peer_synced = False
+    if not from_peer:
+        try:
+            conn = _db_connect()
+            try:
+                conn.execute("DELETE FROM orders")
+                _seed_inventory(conn, replace=True)
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"[Reset Engine] SQLite order/inventory reset warning: {e}")
 
-    try:
-        import httpx
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            await client.delete(GATEWAY_CLEAR)
-    except Exception as e:
-        logger.warning(f"[Reset Engine] Gateway alerts clear warning: {e}")
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=3.0, limits=httpx.Limits(max_keepalive_connections=0)) as client:
+                await client.delete(GATEWAY_CLEAR)
+        except Exception as e:
+            logger.warning(f"[Reset Engine] Gateway alerts clear warning: {e}")
+
+        peer_port = 8084 if PORT == 8082 else 8082
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=3.0, limits=httpx.Limits(max_keepalive_connections=0)) as client:
+                peer_resp = await client.post(
+                    f"http://localhost:{peer_port}/api/reset-codebase",
+                    params={"from_peer": "true"},
+                )
+                peer_synced = peer_resp.status_code == 200
+                logger.info(f"[Reset Engine] Synced reset to peer :{peer_port} -> HTTP {peer_resp.status_code}")
+        except Exception as e:
+            logger.warning(f"[Reset Engine] Peer node :{peer_port} sync warning: {e}")
+
+    restored = False
+    if not from_peer and os.path.exists(_FAULTY_BACKUP):
+        tmp_path = None
+        try:
+            with open(_FAULTY_BACKUP, "r", encoding="utf-8") as src_f:
+                backup_src = src_f.read()
+            target_dir = os.path.dirname(os.path.abspath(__file__))
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target_dir,
+                prefix=".reset_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_f:
+                tmp_path = tmp_f.name
+                tmp_f.write(backup_src)
+                tmp_f.flush()
+                os.fsync(tmp_f.fileno())
+            os.replace(tmp_path, os.path.abspath(__file__))
+            tmp_path = None
+            restored = True
+            logger.info(f"[Reset Engine] Codebase atomically restored from {_FAULTY_BACKUP}")
+        except Exception as e:
+            logger.error(f"[Reset Engine] Failed to restore backup: {e}")
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     return {
         "status": "RESET_SUCCESSFUL",
         "message": "Target app reverted to faulty state, state flushed, alerts cleared.",
         "backup_restored": restored,
+        "peer_synced": peer_synced,
+        "port": PORT,
     }
 
 
@@ -2929,17 +3185,7 @@ async def cause_memory_leak(background_tasks: BackgroundTasks, cycles: int = 500
     dummy_request_meta = type("Req", (), {"client": type("C", (), {"host": "127.0.0.1"})(), "headers": {}})()
 
     for _ in range(cycles):
-        PRODUCT_VIEW_LOG.append({
-            "timestamp":    datetime.now(timezone.utc).isoformat(),
-            "client_ip":    "chaos-injector",
-            "user_agent":   "HealOps/chaos-engine",
-            "product_count": len(CATALOG),
-            "catalog_snapshot": [
-                {"sku": p["sku"], "stock": INVENTORY.get(p["sku"], {}).get("stock", 0)}
-                for p in CATALOG
-            ],
-            "request_id": uuid.uuid4().hex,
-        })
+        log_product_view(dummy_request_meta, CATALOG)
 
     after = len(PRODUCT_VIEW_LOG)
     size_kb = round(len(json.dumps(PRODUCT_VIEW_LOG, default=str)) / 1024, 2)
@@ -2989,7 +3235,7 @@ async def unindexed_search(q: str, background_tasks: BackgroundTasks):
         accum += (i ^ 0x55) & 0xFF
 
     elapsed = time.monotonic() - t0
-    matched = [p for p in INVENTORY.values() if q.lower() in p["name"].lower() or q.lower() in p["category"].lower()]
+    matched = [p for p in _get_all_products_db() if q.lower() in p["name"].lower() or q.lower() in p["category"].lower()]
 
     if elapsed > 0.05:  # latency SLA breach threshold (50ms)
         logs = (
@@ -3027,6 +3273,77 @@ async def cause_cpu_starvation(background_tasks: BackgroundTasks):
     Explicit trigger for Fault 3: Blocking CPU Event-Loop Starvation (HIGH_CPU_LOAD).
     """
     return await unindexed_search(q="ALL_UNINDEXED_WILDCARD", background_tasks=background_tasks)
+
+
+# ─────────────────────────────────────────────
+# FAULT 2 TRIGGER: Inventory Race / Concurrent Stock Contention
+# ─────────────────────────────────────────────
+
+@app.api_route("/cause-fault-2", methods=["GET", "POST"])
+async def cause_fault_2(background_tasks: BackgroundTasks):
+    """
+    Explicit trigger for Fault 2: INVENTORY_RACE_CORRUPTION.
+    Simulates concurrent stock contention against `stock_update_unsafe()` and dispatches
+    a structured HealOps alert if race/contention conditions are exercised.
+    """
+    import threading
+    race_outcomes: list[str] = []
+
+    def _probe_stock(idx: int) -> None:
+        try:
+            stock_update_unsafe([CartItem(sku="LT-ASUS-ROG", quantity=3)], f"RACE-PROBE-{idx}")
+            race_outcomes.append("SUCCEEDED")
+        except HTTPException as exc:
+            race_outcomes.append(f"HTTP_{exc.status_code}")
+        except Exception as exc:
+            race_outcomes.append(f"ERR_{type(exc).__name__}")
+
+    t1 = threading.Thread(target=_probe_stock, args=(1,))
+    t2 = threading.Thread(target=_probe_stock, args=(2,))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    # Restore probed stock cleanly back to baseline after contention simulation
+    conn = _db_connect()
+    try:
+        succeeded_count = race_outcomes.count("SUCCEEDED")
+        if succeeded_count > 0:
+            conn.execute(
+                "UPDATE inventory SET stock = stock + ? WHERE sku = ?",
+                (succeeded_count * 3, "LT-ASUS-ROG"),
+            )
+            conn.commit()
+    finally:
+        conn.close()
+
+    fault_logs = (
+        f"INVENTORY_RACE_CORRUPTION probe in stock_update_unsafe(): "
+        f"concurrent checkout outcomes={race_outcomes}. "
+        "Verifying atomic SQLite lock protection across Node A (:8082) and Node B (:8084)."
+    )
+    logger.warning(fault_logs)
+    background_tasks.add_task(
+        dispatch_healops_alert,
+        alert_type="INVENTORY_RACE_CORRUPTION",
+        severity="HIGH",
+        metric_name="stock_integrity_violations",
+        metric_value=float(len(race_outcomes)),
+        threshold=1.0,
+        logs=fault_logs,
+        details={
+            "fault_class": "RaceCondition",
+            "fault_function": "stock_update_unsafe",
+            "outcomes": race_outcomes,
+        },
+    )
+    return {
+        "status": "FAULT_TRIGGERED",
+        "fault_type": "INVENTORY_RACE_CORRUPTION",
+        "outcomes": race_outcomes,
+        "alert_dispatched": True,
+    }
 
 
 # ─────────────────────────────────────────────
@@ -3430,5 +3747,8 @@ if __name__ == "__main__":
         port=PORT,
         reload=True,
         reload_dirs=[WORKSPACE_ROOT],
+        reload_includes=["*.py"],
+        reload_excludes=["*.db*", "*.tmp", ".*"],
+        timeout_graceful_shutdown=2,
         log_level="info",
     )

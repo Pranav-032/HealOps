@@ -1,4 +1,4 @@
-# Virtual Environment
+# Virtual Environments
 venv/
 .venv/
 env/
@@ -6,10 +6,14 @@ ENV/
 env.bak/
 venv.bak/
 
-# Dependencies
+# Frontend Dependencies & Build Outputs
 node_modules/
 frontend_sre_dashboard/node_modules/
 frontend_shopstream/node_modules/
+frontend_sre_dashboard/dist/
+frontend_shopstream/dist/
+dist/
+build/
 
 # Archives
 *.zip
@@ -17,7 +21,7 @@ frontend_shopstream/node_modules/
 *.rar
 *.7z
 
-# Python cache & compiled bytecode
+# Python Cache, Bytecode & Tooling Caches
 __pycache__/
 *.py[cod]
 *$py.class
@@ -26,28 +30,43 @@ __pycache__/
 .ruff_cache/
 .coverage
 htmlcov/
-dist/
-build/
 *.egg-info/
-frontend_sre_dashboard/dist/
-frontend_shopstream/dist/
 
-# Environment Secrets
+# Secrets, Keys & Local Environment Config
 .env
+.env.*
 !.env.example
 *.local
+*.pem
+*.key
+*.crt
 
-# SQLite & Runtime State
+# Local Databases, WAL Files & Vector Stores
 *.db
+*.db-wal
+*.db-shm
+*.sqlite
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+chroma_db/
+chromadb/
+backend/module_2_diagnostics/data/chroma_db/
 !backend/module_2_diagnostics/data/chroma_db/.gitkeep
-.drained_*
-.main_faulty_backup.py
+backend/data/
 data/canary_sandbox/
 data/chatops_history/
 data/github_prs/
+.drained_*
+.main_faulty_backup.py
 
-# OS / Editor files
+# Local Model Weights (if downloaded inside workspace)
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+
+# IDE, OS & Temporary/Log Files
 .DS_Store
 Thumbs.db
 .vscode/
@@ -56,5 +75,3 @@ Thumbs.db
 *.bak
 *.tmp
 *.swp
-
-

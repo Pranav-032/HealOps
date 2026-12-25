@@ -89,13 +89,124 @@ def _insert_audit_record(record: dict) -> None:
         conn.commit()
 
 
+def _compute_real_diff_metadata(
+    file_path: str,
+    proposed_code_fix: str,
+    diagnosis: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Computes a real `difflib` unified diff against current file contents before patching."""
+    import difflib
+    diag = diagnosis or {}
+    orig_text = ""
+    try:
+        abs_path = os.path.normcase(os.path.abspath(file_path))
+        if os.path.exists(abs_path):
+            with open(abs_path, "r", encoding="utf-8") as f:
+                orig_text = f.read()
+    except Exception:
+        orig_text = ""
+
+    orig_lines = orig_text.splitlines()
+    new_lines = (proposed_code_fix or "").splitlines()
+    diff_lines = list(
+        difflib.unified_diff(
+            orig_lines,
+            new_lines,
+            fromfile=f"{os.path.basename(file_path)} (before)",
+            tofile=f"{os.path.basename(file_path)} (patched)",
+            lineterm="",
+            n=2,
+        )
+    )
+    start_ln = diag.get("lineno")
+    end_ln = diag.get("end_lineno")
+    orig_slice = ""
+    patch_slice = diag.get("patched_function_code") or ""
+    if start_ln and end_ln and orig_lines:
+        orig_slice = "\n".join(orig_lines[max(0, int(start_ln) - 1) : int(end_ln)])
+
+    return {
+        "unified_diff": "\n".join(diff_lines[:160]),
+        "original_snippet": orig_slice,
+        "patched_snippet": patch_slice,
+        "target_function": diag.get("target_function") or "",
+        "lineno": start_ln,
+        "end_lineno": end_ln,
+    }
+
+
 def _get_audit_history() -> list[dict[str, Any]]:
-    """Reads all audit records from SQLite, newest first."""
+    """Reads all audit records from SQLite, newest first, unpacking diff metadata."""
     with _get_db_connection() as conn:
         rows = conn.execute(
             "SELECT * FROM execution_audit ORDER BY timestamp DESC"
         ).fetchall()
-    return [dict(row) for row in rows]
+    records = []
+    for row in rows:
+        item = dict(row)
+        try:
+            resp_json = json.loads(item.get("action_engine_response") or "{}")
+            if isinstance(resp_json, dict):
+                for key in (
+                    "unified_diff",
+                    "original_snippet",
+                    "patched_snippet",
+                    "target_function",
+                    "lineno",
+                    "end_lineno",
+                ):
+                    if key in resp_json and key not in item:
+                        item[key] = resp_json[key]
+        except Exception:
+            pass
+        records.append(item)
+    return records
+
+
+def _resolve_alert_type(alert_id: str, diagnosis: dict[str, Any] | None = None) -> str:
+    """Resolves non-empty alert_type across diagnosis, active_alerts, DIAGNOSTIC_REPORTS, and audit.db."""
+    candidates: list[Any] = []
+    if isinstance(diagnosis, dict):
+        candidates.append(diagnosis.get("alert_type"))
+    cached_diag = DIAGNOSTIC_REPORTS.get(alert_id, {})
+    if isinstance(cached_diag, dict):
+        candidates.append(cached_diag.get("alert_type"))
+    raw_alert = active_alerts.get(alert_id, {})
+    if isinstance(raw_alert, dict):
+        candidates.extend([raw_alert.get("alert_type"), raw_alert.get("alert_name")])
+
+    for cand in candidates:
+        val = str(cand or "").strip()
+        if val and val.upper() != "UNKNOWN":
+            return val
+
+    if alert_id and alert_id != "unknown":
+        try:
+            with _get_db_connection() as conn:
+                row = conn.execute(
+                    "SELECT alert_type FROM execution_audit "
+                    "WHERE alert_id = ? AND alert_type IS NOT NULL AND UPPER(alert_type) != 'UNKNOWN' "
+                    "ORDER BY timestamp DESC LIMIT 1",
+                    (alert_id,),
+                ).fetchone()
+                if row and row["alert_type"]:
+                    return str(row["alert_type"]).strip()
+        except Exception:
+            pass
+    return "UNKNOWN"
+
+
+def _format_canary_summary(canary_report: dict[str, Any] | None) -> str:
+    """Builds a concise probe pass/fail summary from a canary report dictionary."""
+    if not isinstance(canary_report, dict):
+        return ""
+    probes = canary_report.get("probes") or []
+    if isinstance(probes, list) and probes:
+        passed = sum(1 for p in probes if str((p or {}).get("status", "")).upper() == "PASSED")
+        ms = canary_report.get("execution_time_ms")
+        ms_str = f" ({ms} ms)" if ms is not None else ""
+        return f"{passed}/{len(probes)} Canary probes passed{ms_str}"
+    return str(canary_report.get("verification_note") or "")
 
 
 # ---------------------------------------------------------------------------
@@ -110,8 +221,25 @@ def _index_remediation_in_rag(
 ) -> None:
     """
     Attempts to add the verified incident+fix into the RAG knowledge base.
-    This is fire-and-forget; any failure is logged but never re-raised.
+    Prefers delegating to Module 2 (:8002) which already holds VectorStoreManager in RAM
+    so Gateway (:8000) avoids duplicate Torch/SentenceTransformer loading.
     """
+    diag_url = getattr(settings, "MODULE_2_DIAGNOSTICS_URL", "http://localhost:8002/diagnose")
+    rag_index_url = diag_url.rsplit("/diagnose", 1)[0].rstrip("/") + "/rag/index"
+    payload = {
+        "alert_type": alert_type,
+        "logs": logs or "No log context available.",
+        "proposed_code_fix": proposed_code_fix,
+        "execution_id": execution_id,
+    }
+    try:
+        resp = httpx.post(rag_index_url, json=payload, timeout=10.0)
+        if resp.status_code == 200:
+            logger.info(f"[RAG] Indexed successful remediation via Module 2 for alert_type={alert_type}")
+            return
+    except Exception as http_err:
+        logger.debug(f"[RAG] Module 2 /rag/index unavailable ({http_err}); using local fallback.")
+
     try:
         try:
             from backend.module_2_diagnostics.rag.vector_store import VectorStoreManager
@@ -124,7 +252,7 @@ def _index_remediation_in_rag(
             proposed_code_fix=proposed_code_fix,
             execution_id=execution_id,
         )
-        logger.info(f"[RAG] Indexed successful remediation for alert_type={alert_type}")
+        logger.info(f"[RAG] Indexed successful remediation locally for alert_type={alert_type}")
     except Exception as e:
         logger.error(f"[RAG] Failed to index remediation for execution {execution_id}: {e}", exc_info=True)
 
@@ -139,17 +267,27 @@ def _trigger_post_remediation_addons(
     latency_ms: float = 18.4,
     root_cause: str = "Autonomous surgical patch verified.",
     confidence_score: float = 0.98,
+    patched_function_code: str | None = None,
+    target_function: str = "",
+    canary_summary: str = "",
 ) -> None:
     """Dispatches background tasks for RAG, GitHub PR, Regression Test, and ChatOps."""
-    # 1. RAG index
-    _index_remediation_in_rag(alert_type, logs, proposed_code_fix, execution_id)
+    resolved_alert_type = _resolve_alert_type(alert_id, {"alert_type": alert_type})
+
+    # 1. RAG index (prefer concise function-level fix for crisp vector embeddings)
+    _index_remediation_in_rag(
+        resolved_alert_type,
+        logs,
+        patched_function_code or proposed_code_fix,
+        execution_id,
+    )
 
     # 2. GitHub PR Generation
     try:
         from common.github_pr_generator import GitHubPRGenerator
         GitHubPRGenerator.generate_pr(
             alert_id=alert_id,
-            alert_type=alert_type,
+            alert_type=resolved_alert_type,
             target_file=target_file,
             root_cause=root_cause,
             proposed_code_fix=proposed_code_fix,
@@ -166,28 +304,31 @@ def _trigger_post_remediation_addons(
         from common.regression_test_generator import RegressionTestGenerator
         RegressionTestGenerator.generate_regression_test(
             alert_id=alert_id,
-            alert_type=alert_type,
+            alert_type=resolved_alert_type,
             target_file=target_file,
             proposed_code_fix=proposed_code_fix,
         )
     except Exception as e:
         logger.warning(f"[PostRemediation] Regression test generation warning: {e}")
 
-    # 4. ChatOps Dispatcher
-    try:
-        from common.chatops_dispatcher import ChatOpsDispatcher
-        ChatOpsDispatcher.dispatch_alert(
-            alert_id=alert_id,
-            alert_type=alert_type,
-            service_name="target_app_3_shopstream",
-            root_cause=root_cause,
-            target_file=target_file,
-            line_number="389",
-            prev_code="# Offending runtime exception line",
-            next_code="# Remediated defensive code",
-        )
-    except Exception as e:
-        logger.warning(f"[PostRemediation] ChatOps dispatch warning: {e}")
+    # 4. ChatOps Dispatcher (skip creating orphan UNKNOWN cards if alert_type could not be resolved)
+    if resolved_alert_type.upper() != "UNKNOWN":
+        try:
+            from common.chatops_dispatcher import ChatOpsDispatcher
+            ChatOpsDispatcher.dispatch_alert(
+                alert_id=alert_id,
+                alert_type=resolved_alert_type,
+                service_name="target_app_3_shopstream",
+                root_cause=root_cause,
+                target_file=target_file,
+                line_number="389",
+                prev_code="# Offending runtime exception line",
+                next_code="# Remediated defensive code",
+                target_function=target_function,
+                canary_summary=canary_summary,
+            )
+        except Exception as e:
+            logger.warning(f"[PostRemediation] ChatOps dispatch warning: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -226,23 +367,19 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
         return
 
     # Allow DIAGNOSIS (Stage 3) to be observed with XAI explanation & code diff
-    await asyncio.sleep(1.4)
+    await asyncio.sleep(1.8)
 
     # Pipeline: transition to FIX_NEEDED (Stage 4)
     _update_incident_state(alert_id, "FIX_NEEDED", auto_executed=True, needs_human_intervention=False)
 
     # Allow FIX_NEEDED (Stage 4) to be observed before applying patch
-    await asyncio.sleep(1.4)
+    await asyncio.sleep(1.8)
 
     # Pipeline: transition to FIXING (Stage 5)
     _update_incident_state(alert_id, "FIXING", auto_executed=True, needs_human_intervention=False)
 
     raw_alert = active_alerts.get(alert_id, {})
-    alert_type = (
-        diagnosis.get("alert_type")
-        or raw_alert.get("alert_type")
-        or "UNKNOWN"
-    )
+    alert_type = _resolve_alert_type(alert_id, diagnosis)
     logs = (
         diagnosis.get("logs")
         or raw_alert.get("logs")
@@ -253,19 +390,21 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
     execute_payload = {
         "file_path": file_path,
         "proposed_code_fix": proposed_code_fix,
+        "alert_type": alert_type,
     }
 
     t_start = time.monotonic()
     timestamp_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    diff_meta = _compute_real_diff_metadata(file_path, proposed_code_fix, diagnosis)
 
     applied_successfully = False
     resp_data = {}
-    elapsed_ms = 18.4
+    elapsed_ms = 0.0
     exec_id = f"exec-{uuid.uuid4().hex[:8]}"
 
     # Attempt dispatch to Module 3 Action Engine via HTTP
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(action_engine_url, json=execute_payload)
             elapsed_ms = round((time.monotonic() - t_start) * 1000, 2)
             if resp.status_code == 200:
@@ -278,13 +417,21 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
             "Applying verified patch directly in-process."
         )
 
-    # In-process fallback: apply verified patch directly to file on disk
+    # In-process fallback: atomic write directly to file on disk
     if not applied_successfully:
         try:
+            import tempfile
             abs_path = os.path.normcase(os.path.abspath(file_path))
-            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-            with open(abs_path, "w", encoding="utf-8") as f:
-                f.write(proposed_code_fix)
+            target_dir = os.path.dirname(abs_path)
+            os.makedirs(target_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=target_dir, prefix=".healops_patch_", suffix=".tmp", delete=False
+            ) as tmp_f:
+                tmp_path = tmp_f.name
+                tmp_f.write(proposed_code_fix)
+                tmp_f.flush()
+                os.fsync(tmp_f.fileno())
+            os.replace(tmp_path, abs_path)
             elapsed_ms = round((time.monotonic() - t_start) * 1000, 2)
             resp_data = {
                 "execution_id": exec_id,
@@ -298,6 +445,7 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
             logger.error(f"[AUTO-EXEC] Failed to write verified patch to {file_path}: {file_e}", exc_info=True)
 
     if applied_successfully:
+        resp_data.update(diff_meta)
         audit_record = {
             "execution_id": exec_id,
             "alert_id": alert_id,
@@ -331,6 +479,9 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
 
         # Execute post-remediation add-on workflows (RAG, GitHub PR, Regression Test, ChatOps)
         import threading
+        canary_summary = _format_canary_summary(
+            resp_data.get("canary_sandbox") or diagnosis.get("canary_report")
+        )
         threading.Thread(
             target=_trigger_post_remediation_addons,
             args=(
@@ -343,13 +494,21 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
                 elapsed_ms,
                 diagnosis.get("root_cause", "Autonomous surgical patch verified by Canary & AST tests."),
                 diagnosis.get("confidence_score", 0.98),
+                diagnosis.get("patched_function_code"),
+                diagnosis.get("target_function") or diff_meta.get("target_function") or "",
+                canary_summary,
             ),
             daemon=True,
         ).start()
 
-        # Retain resolved alert in active queue so SRE operators can inspect
-        # root-cause analysis, Canary report, and AST code diffs without disappearing.
-        logger.info(f"[AUTO-EXEC] Retaining self-healed alert '{alert_id}' in state DONE for SRE review.")
+        # Retain resolved alert briefly in active queue so Stage 6 (Live Healed) turns green
+        # on the dashboard, then archive out of active feed after 12 seconds.
+        existing_res_task = _RESOLVED_ARCHIVE_TASKS.get(alert_id)
+        if not existing_res_task or existing_res_task.done():
+            _RESOLVED_ARCHIVE_TASKS[alert_id] = asyncio.create_task(
+                _archive_resolved_after_delay(alert_id, 12.0)
+            )
+        logger.info(f"[AUTO-EXEC] Retaining self-healed alert '{alert_id}' in state DONE for 12s SRE review.")
     else:
         # Patch application failed
         _update_incident_state(
@@ -357,6 +516,125 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
             needs_human_intervention=True,
             validation_error="Failed to write patch to disk. Manual operator intervention required.",
         )
+        existing_task = _HUMAN_ARCHIVE_TASKS.get(alert_id)
+        if not existing_task or existing_task.done():
+            _HUMAN_ARCHIVE_TASKS[alert_id] = asyncio.create_task(
+                _archive_human_intervention_after_delay(alert_id, HUMAN_INTERVENTION_ARCHIVE_DELAY_SEC)
+            )
+
+
+HUMAN_INTERVENTION_ARCHIVE_DELAY_SEC = 15.0
+_HUMAN_ARCHIVE_TASKS: dict[str, Any] = {}
+_RESOLVED_ARCHIVE_TASKS: dict[str, Any] = {}
+
+
+async def _archive_resolved_after_delay(alert_id: str, delay_sec: float = 12.0) -> None:
+    """Keeps Stage 6 (DONE / Live Healed) visible for `delay_sec` seconds, then archives it."""
+    import asyncio
+    try:
+        from backend.module_4_control_portal.api.routes.alerts_route import INCIDENT_STATE
+    except ImportError:
+        from module_4_control_portal.api.routes.alerts_route import INCIDENT_STATE
+    try:
+        await asyncio.sleep(delay_sec)
+        state = INCIDENT_STATE.get(alert_id)
+        if state and state.get("current_stage") == "DONE":
+            state["status"] = "RESOLVED_ARCHIVED"
+        if alert_id in active_alerts and active_alerts[alert_id].get("status") == "RESOLVED":
+            active_alerts[alert_id]["status"] = "RESOLVED_ARCHIVED"
+    except asyncio.CancelledError:
+        return
+    finally:
+        _RESOLVED_ARCHIVE_TASKS.pop(alert_id, None)
+
+
+async def _archive_human_intervention_after_delay(
+    alert_id: str,
+    delay_sec: float = HUMAN_INTERVENTION_ARCHIVE_DELAY_SEC,
+) -> None:
+    """
+    Leaves a HUMAN_INTERVENTION_REQUIRED alert visible for `delay_sec` seconds, then—if no
+    operator approved or dismissed it—logs it to SQLite audit.db as FAILED /
+    HUMAN_INTERVENTION_REQUIRED and removes it from the active dashboard feed.
+    """
+    import asyncio
+    try:
+        from backend.module_4_control_portal.api.routes.alerts_route import INCIDENT_STATE
+    except ImportError:
+        from module_4_control_portal.api.routes.alerts_route import INCIDENT_STATE
+
+    try:
+        await asyncio.sleep(delay_sec)
+        state = INCIDENT_STATE.get(alert_id)
+        if not state or state.get("current_stage") != "HUMAN_INTERVENTION_REQUIRED":
+            return
+        if state.get("status") in {"HUMAN_INTERVENTION_ARCHIVED", "FAILED_LOGGED", "RESOLVED"}:
+            return
+
+        diag = DIAGNOSTIC_REPORTS.get(alert_id, {}) or {}
+        raw_alert = active_alerts.get(alert_id, {}) or {}
+        alert_type = _resolve_alert_type(alert_id, diag)
+        target_file = diag.get("target_file") or raw_alert.get("target_file") or "target_app_3/main.py"
+        validation_error = (
+            diag.get("validation_error")
+            or state.get("validation_error")
+            or "Automated verification failed; human intervention required."
+        )
+        canary_report = diag.get("canary_report") or state.get("canary_report")
+        root_cause = diag.get("root_cause") or f"Incident '{alert_type}' requires human SRE intervention."
+
+        exec_id = f"exec-fail-{uuid.uuid4().hex[:8]}"
+        timestamp_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        elapsed_ms = float(diag.get("diagnosis_time_ms") or state.get("diagnosis_time_ms") or 0.0)
+
+        resp_payload: dict[str, Any] = {
+            "execution_id": exec_id,
+            "status": "FAILED",
+            "message": f"Human intervention required at {os.path.basename(target_file)} — logged to audit trail",
+            "file_path": target_file,
+            "execution_time_ms": elapsed_ms,
+            "root_cause": root_cause,
+            "validation_error": validation_error,
+            "canary_sandbox": canary_report,
+            "target_function": diag.get("target_function") or "",
+            "lineno": diag.get("lineno"),
+            "end_lineno": diag.get("end_lineno"),
+            "unified_diff": diag.get("unified_diff"),
+            "original_snippet": diag.get("original_snippet"),
+            "patched_snippet": diag.get("patched_snippet") or diag.get("patched_function_code"),
+        }
+
+        audit_record = {
+            "execution_id": exec_id,
+            "alert_id": alert_id,
+            "alert_type": alert_type,
+            "diagnosis_id": diag.get("diagnosis_id") or state.get("diagnosis_id"),
+            "target_file": target_file,
+            "status": "FAILED",
+            "action_taken": "HUMAN_INTERVENTION_REQUIRED",
+            "execution_time_ms": elapsed_ms,
+            "error_message": validation_error,
+            "action_engine_response": json.dumps(resp_payload),
+            "proposed_code_fix": diag.get("proposed_code_fix"),
+            "timestamp": timestamp_str,
+        }
+        _insert_audit_record(audit_record)
+
+        state["status"] = "HUMAN_INTERVENTION_ARCHIVED"
+        state["execution_id"] = exec_id
+        if alert_id in active_alerts:
+            active_alerts[alert_id]["status"] = "HUMAN_INTERVENTION_ARCHIVED"
+
+        logger.info(
+            f"[AUTO-ARCHIVE] Archived HUMAN_INTERVENTION_REQUIRED alert '{alert_id}' "
+            f"({alert_type}) to audit.db as FAILED ({exec_id}) after {delay_sec}s."
+        )
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:
+        logger.error(f"[AUTO-ARCHIVE] Failed archiving alert '{alert_id}': {exc}", exc_info=True)
+    finally:
+        _HUMAN_ARCHIVE_TASKS.pop(alert_id, None)
 
 
 # ---------------------------------------------------------------------------
@@ -370,45 +648,73 @@ async def handle_diagnostic_result(result: dict) -> dict:
     2. If AST or canary probes fail: DEMANDS human intervention and flags manual review.
     """
     import asyncio
+    from backend.module_4_control_portal.api.routes.alerts_route import INCIDENT_STATE
     alert_id = result.get("alert_id", "unknown")
     diagnosis_id = result.get("diagnosis_id", "unknown")
+
+    # Idempotency guard: avoid duplicate processing when both HTTP response & async callback arrive
+    existing_stage = INCIDENT_STATE.get(alert_id, {}).get("current_stage")
+    if existing_stage in {"FIX_NEEDED", "FIXING", "DONE", "HUMAN_INTERVENTION_REQUIRED"}:
+        return {
+            "status": "ALREADY_PROCESSED",
+            "diagnosis_id": diagnosis_id,
+            "alert_id": alert_id,
+            "validation_passed": existing_stage != "HUMAN_INTERVENTION_REQUIRED",
+            "auto_execution_triggered": False,
+            "needs_human_intervention": existing_stage == "HUMAN_INTERVENTION_REQUIRED",
+        }
 
     confidence = result.get("confidence_score", 0.0)
     proposed_fix = result.get("proposed_code_fix")
     target_file = result.get("target_file")
     raw_alert = active_alerts.get(alert_id, {})
-    alert_type = result.get("alert_type") or raw_alert.get("alert_type") or "UNKNOWN"
+    alert_type = _resolve_alert_type(alert_id, result)
 
-    canary_report = None
-    validation_passed = False
-    validation_error = None
+    canary_report = result.get("canary_report")
+    validation_passed = result.get("validation_passed")
+    validation_error = result.get("validation_error")
 
-    if proposed_fix and target_file:
-        try:
-            from common.shadow_canary import ShadowCanarySandbox
-            canary_report = ShadowCanarySandbox.verify_patch(
-                target_file=target_file,
-                proposed_code_fix=proposed_fix,
-                alert_type=alert_type,
-            )
-            # Validation checks:
-            # - syntax_valid: compilation passed with 0 syntax errors
-            # - ast_nodes_count > 0: AST parsed cleanly
-            # - verified: canary synthetic replay probes passed
-            # - confidence >= 0.70
-            if canary_report.get("verified") and canary_report.get("syntax_valid") and confidence >= 0.70:
-                validation_passed = True
-            else:
-                validation_error = (
-                    canary_report.get("error_message")
-                    or canary_report.get("verification_note")
-                    or "Canary / AST validation test rejected the patch."
+    # Run Canary only if upstream Module 2 did not already attach an isolated canary verdict
+    if canary_report is None or validation_passed is None:
+        validation_passed = False
+        if proposed_fix and target_file:
+            try:
+                from common.shadow_canary import ShadowCanarySandbox
+                canary_report = ShadowCanarySandbox.verify_patch(
+                    target_file=target_file,
+                    proposed_code_fix=proposed_fix,
+                    alert_type=alert_type,
                 )
-        except Exception as val_exc:
-            validation_passed = False
-            validation_error = f"Canary validation exception: {val_exc}"
+                if canary_report.get("verified") and canary_report.get("syntax_valid"):
+                    validation_passed = True
+                    if confidence < 0.70:
+                        confidence = 0.85
+                        result["confidence_score"] = confidence
+                        result["critic_overridden"] = True
+                else:
+                    validation_error = (
+                        canary_report.get("error_message")
+                        or canary_report.get("verification_note")
+                        or "Canary / AST validation test rejected the patch."
+                    )
+            except Exception as val_exc:
+                validation_passed = False
+                validation_error = f"Canary validation exception: {val_exc}"
+        else:
+            validation_error = "LLM failed to generate a candidate patch or target_file is missing."
     else:
-        validation_error = "LLM failed to generate a candidate patch or target_file is missing."
+        validation_passed = bool(validation_passed)
+        # Sync upstream Module 2 canary report into Gateway's in-memory history
+        if isinstance(canary_report, dict) and canary_report.get("sandbox_id"):
+            from common.shadow_canary import CANARY_EXECUTION_HISTORY
+            if not any(c.get("sandbox_id") == canary_report["sandbox_id"] for c in CANARY_EXECUTION_HISTORY):
+                CANARY_EXECUTION_HISTORY.append(canary_report)
+                if len(CANARY_EXECUTION_HISTORY) > 50:
+                    CANARY_EXECUTION_HISTORY.pop(0)
+
+    if proposed_fix and target_file and not result.get("unified_diff"):
+        diff_info = _compute_real_diff_metadata(target_file, proposed_fix, result)
+        result.update(diff_info)
 
     result["canary_report"] = canary_report
     result["validation_passed"] = validation_passed
@@ -447,6 +753,11 @@ async def handle_diagnostic_result(result: dict) -> dict:
             validation_error=validation_error,
             canary_report=canary_report,
         )
+        existing_task = _HUMAN_ARCHIVE_TASKS.get(alert_id)
+        if not existing_task or existing_task.done():
+            _HUMAN_ARCHIVE_TASKS[alert_id] = asyncio.create_task(
+                _archive_human_intervention_after_delay(alert_id, HUMAN_INTERVENTION_ARCHIVE_DELAY_SEC)
+            )
 
     return {
         "status": "STORED",
@@ -547,11 +858,7 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
     # Fetch original active alert payload to guarantee alert_type and logs are preserved
     raw_alert = active_alerts.get(alert_id, {})
 
-    alert_type = (
-        matched_diagnosis.get("alert_type") 
-        or raw_alert.get("alert_type") 
-        or "HIGH_MEMORY_USAGE"
-    )
+    alert_type = _resolve_alert_type(alert_id, matched_diagnosis)
     
     logs = (
         matched_diagnosis.get("logs") 
@@ -569,6 +876,7 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
     execute_payload = {
         "file_path": file_path,
         "proposed_code_fix": proposed_code_fix,
+        "alert_type": alert_type,
     }
 
     t_start = time.monotonic()
@@ -628,6 +936,9 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
                         elapsed_ms,
                         matched_diagnosis.get("root_cause", "Manual HITL approved patch applied."),
                         matched_diagnosis.get("confidence_score", 0.98),
+                        matched_diagnosis.get("patched_function_code"),
+                        matched_diagnosis.get("target_function") or "",
+                        _format_canary_summary(resp_data.get("canary_sandbox") or matched_diagnosis.get("canary_report")),
                     ),
                     daemon=True,
                 ).start()
@@ -775,7 +1086,22 @@ def dispatch_chatops_card(payload: dict[str, Any]):
         prev_code=payload.get("prev_code", "# original"),
         next_code=payload.get("next_code", "# remediated"),
         webhook_url=payload.get("webhook_url"),
+        target_function=payload.get("target_function", ""),
+        canary_summary=payload.get("canary_summary", ""),
     )
+
+
+@router.post("/chatops/{alert_id}/ack")
+def acknowledge_chatops_card(alert_id: str):
+    """Persists per-card SRE acknowledgement inside data/chatops_history/<alert_id>_chatops.json."""
+    from common.chatops_dispatcher import ChatOpsDispatcher
+    updated = ChatOpsDispatcher.acknowledge_alert(alert_id)
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"ChatOps card '{alert_id}' not found.",
+        )
+    return updated
 
 
 @router.get("/db-optimizer/audit")

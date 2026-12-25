@@ -73,7 +73,7 @@ def _update_incident_state(alert_id: str, stage: str, **extra) -> None:
             "auto_executed": False,
             "execution_id": None,
             "needs_human_intervention": False,
-            "validation_passed": True,
+            "validation_passed": None,
             "validation_error": None,
             "created_at": now,
         }
@@ -125,12 +125,12 @@ async def _dispatch_to_diagnostics(alert_dict: dict[str, Any]) -> None:
     alert_id = alert_dict.get("alert_id")
 
     # Allow ALERT_TRIGGERED to be observed on dashboard
-    await asyncio.sleep(1.2)
+    await asyncio.sleep(1.5)
     if alert_id:
         _update_incident_state(alert_id, "ALERT_SHOWN")
 
     # Allow ALERT_SHOWN (Triaged) to be observed before triggering diagnosis
-    await asyncio.sleep(1.2)
+    await asyncio.sleep(1.5)
 
     diagnostics_url = getattr(
         settings,
@@ -140,7 +140,7 @@ async def _dispatch_to_diagnostics(alert_dict: dict[str, Any]) -> None:
 
     diagnostic_result = None
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=5.0)) as client:
             resp = await client.post(diagnostics_url, json=alert_dict)
             if resp.status_code == 200:
                 logger.info(
@@ -163,26 +163,33 @@ async def _dispatch_to_diagnostics(alert_dict: dict[str, Any]) -> None:
             orchestrator = GraphOrchestrator()
             state_output = orchestrator.run(
                 alert_name=alert_dict.get("alert_type") or "UnknownAlert",
-                container_id=alert_dict.get("container_id", "target_app_3_local"),
+                container_id=alert_dict.get("container_id", "target_app_3_8082"),
                 severity=alert_dict.get("severity", "CRITICAL"),
                 raw_logs=alert_dict.get("logs", ""),
                 target_file=alert_dict.get("target_file", ""),
+                alert_id=alert_id or "",
             )
             diag_data = state_output.get("diagnosis") or {}
             diagnostic_result = {
                 "diagnosis_id": f"diag-{uuid.uuid4().hex[:8]}",
                 "alert_id": alert_id,
-                "root_cause": diag_data.get("root_cause", "Deterministic surgical patch synthesized."),
-                "confidence_score": state_output.get("confidence_score", 0.98),
+                "root_cause": diag_data.get("root_cause", "GraphRAG surgical patch synthesized."),
+                "confidence_score": state_output.get("confidence_score", 0.90),
                 "action_type": diag_data.get("action_type", "PATCH_FILE"),
                 "target_file": diag_data.get("target_file", alert_dict.get("target_file")),
+                "target_function": diag_data.get("target_function"),
+                "lineno": diag_data.get("lineno"),
+                "end_lineno": diag_data.get("end_lineno"),
+                "patched_function_code": diag_data.get("patched_function_code"),
                 "proposed_code_fix": diag_data.get("proposed_code_fix"),
                 "alert_type": alert_dict.get("alert_type"),
                 "logs": alert_dict.get("logs"),
-                "validation_passed": diag_data.get("validation_passed", True),
+                "validation_passed": diag_data.get("validation_passed", False),
                 "validation_error": diag_data.get("validation_error"),
                 "canary_report": diag_data.get("canary_report"),
                 "needs_human_intervention": diag_data.get("needs_human_intervention", False),
+                "escalation_payload": diag_data.get("escalation_payload") or state_output.get("escalation_payload"),
+                "retry_count": state_output.get("retry_count", 0),
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
         except Exception as in_proc_err:
@@ -203,6 +210,34 @@ async def _dispatch_to_diagnostics(alert_dict: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 # POST /api/v1/alerts/   — Receive alert from chaos app / telemetry
 # ---------------------------------------------------------------------------
+ACTIVE_DEDUP_STAGES = {
+    "ALERT_TRIGGERED",
+    "ALERT_SHOWN",
+    "DIAGNOSIS",
+    "FIX_NEEDED",
+    "FIXING",
+}
+
+
+def _find_active_duplicate_alert(alert_name: str) -> str | None:
+    """Returns existing alert_id if an alert with the same name/type is currently active."""
+    if not alert_name:
+        return None
+    normalized = alert_name.strip().upper()
+    for existing_id, state in INCIDENT_STATE.items():
+        if state.get("current_stage") not in ACTIVE_DEDUP_STAGES:
+            continue
+        existing_alert = active_alerts.get(existing_id, {})
+        existing_name = (
+            existing_alert.get("alert_name")
+            or existing_alert.get("alert_type")
+            or ""
+        ).strip().upper()
+        if existing_name == normalized:
+            return existing_id
+    return None
+
+
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def receive_alert(alert: AlertPayload, background_tasks: BackgroundTasks):
     """
@@ -212,6 +247,30 @@ async def receive_alert(alert: AlertPayload, background_tasks: BackgroundTasks):
     the alert to Module 2 Diagnostics as a BackgroundTask.
     """
     alert_dict = alert.model_dump(mode="json")
+    incoming_name = (
+        alert_dict.get("alert_name")
+        or alert_dict.get("alert_type")
+        or alert.alert_type
+    )
+
+    duplicate_id = _find_active_duplicate_alert(incoming_name)
+    if duplicate_id:
+        current_stage = INCIDENT_STATE.get(duplicate_id, {}).get("current_stage", "ACTIVE")
+        logger.info(
+            f"Deduplicated incoming alert '{incoming_name}' ({alert.alert_id}) from "
+            f"{alert.container_id}: active incident '{duplicate_id}' is already at stage {current_stage}."
+        )
+        return {
+            "status": "DEDUPLICATED",
+            "message": (
+                f"Alert '{incoming_name}' is already active as '{duplicate_id}' "
+                f"(stage: {current_stage}). Skipping duplicate pipeline run."
+            ),
+            "alert_id": duplicate_id,
+            "duplicate_of": duplicate_id,
+            "dropped_alert_id": alert.alert_id,
+        }
+
     active_alerts[alert.alert_id] = alert_dict
 
     # Pipeline: stage 1 (ALERT_TRIGGERED) starts immediately
@@ -246,8 +305,9 @@ async def get_alerts():
         pipeline = INCIDENT_STATE.get(alert_id)
         stage = pipeline.get("current_stage") if pipeline else alert_dict.get("current_stage")
         status_val = alert_dict.get("status") or (pipeline.get("status") if pipeline else None)
-        # Exclude already healed/resolved alerts
-        if stage == "DONE" or status_val == "RESOLVED":
+        # Retain active + recently resolved (DONE) alerts briefly for 6-stage UI visibility;
+        # hide only after auto-archive or manual dismissal.
+        if status_val in {"RESOLVED_ARCHIVED", "HUMAN_INTERVENTION_ARCHIVED", "FAILED_LOGGED"}:
             continue
         diagnosis = DIAGNOSTIC_REPORTS.get(alert_id)
         result.append({
@@ -268,7 +328,8 @@ async def get_incident_states():
     """Returns the 6-stage pipeline state for every tracked incident."""
     active_unresolved = sum(
         1 for aid, st in INCIDENT_STATE.items()
-        if st.get("current_stage") != "DONE" and st.get("status") != "RESOLVED"
+        if st.get("current_stage") != "DONE"
+        and st.get("status") not in {"RESOLVED", "HUMAN_INTERVENTION_ARCHIVED", "FAILED_LOGGED"}
     )
     return {
         "incidents": dict(INCIDENT_STATE),

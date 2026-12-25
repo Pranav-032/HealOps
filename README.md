@@ -1,206 +1,207 @@
-# 🛡️ HealOps — Autonomous Self-Healing DevOps & SRE Platform
+# 🛡️ HealOps — Autonomous Self-Healing Infrastructure & SRE Platform
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688.svg)](https://fastapi.tiangolo.com)
-[![Streamlit](https://img.shields.io/badge/Streamlit-1.32+-FF4B4B.svg)](https://streamlit.io)
-[![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-orange.svg)](https://langchain-ai.github.io/langgraph/)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
+[![LangGraph](https://img.shields.io/badge/LangGraph-1.2-FF6F00)](https://langchain-ai.github.io/langgraph/)
+[![Ollama Llama 3](https://img.shields.io/badge/Ollama-Llama%203-000000)](https://ollama.com)
+[![ChromaDB](https://img.shields.io/badge/ChromaDB-GraphRAG-6C47FF)](https://www.trychroma.com/)
+[![React 19](https://img.shields.io/badge/React-19.3%20%2B%20Vite%208-61DAFB?logo=react&logoColor=black)](https://react.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-> **HealOps** is an autonomous, explainable AI-driven Site Reliability Engineering (SRE) platform. It monitors mission-critical production services, ingests real-time telemetry anomalies, executes cognitive root-cause analysis (RCA) via **LangGraph + Vector RAG + Llama 3**, and executes surgical AST-verified code mutations directly on disk in **< 20 milliseconds** with zero downtime.
+> **HealOps** is an autonomous Site Reliability Engineering (SRE) platform that intercepts runtime failures, isolates crashing functions via **AST Dependency GraphRAG + ChromaDB**, synthesizes and critiques surgical Python fixes using local **Ollama (`llama3`)**, validates patches inside an **isolated Shadow Canary Sandbox**, and atomically hot-reloads dual-node services with zero downtime.
 
 ---
 
-## 🏗️ System Architecture
+## 🎯 Problem Statement & Key Features
 
-HealOps coordinates decoupled microservices operating in a closed-loop autonomous remediation lifecycle:
+Modern microservice outages require manual log triage, context switching, and risky hotfixes under SLA pressure. **HealOps** automates the full closed-loop remediation lifecycle while keeping every mutation verifiable and reversible:
 
-```
-                   ┌────────────────────────────────────────────────────────┐
-                   │           TELEMETRY ANOMALY & ERROR SCRAPER            │
-                   └───────────────────────────┬────────────────────────────┘
-                                               │ Alerts (POST /api/v1/alerts/)
-                                               ▼
- ┌───────────────────────────────┐     ┌────────────────────────────────────┐
- │   TARGET APP 3: SHOPSTREAM    │────►│  PORT 8000: MODULE 4 GATEWAY API   │
- │    (E-Commerce Storefront)    │     │  • Alert Ingest & SQLite Audit DB  │
- │          Port: 8082           │     │  • 6-Stage Incident State Machine  │
- └───────────────▲───────────────┘     └─────────────┬──────────────────────┘
-                 │                                   │ Dispatches Telemetry
-                 │                                   ▼
-                 │                     ┌────────────────────────────────────┐
-                 │                     │  PORT 8002: MODULE 2 DIAGNOSTICS   │
-                 │                     │  • LangGraph Cognitive StateGraph  │
-                 │                     │  • FAISS Vector RAG Runbook Store  │
-                 │                     │  • Llama 3 Surgical Patch Synthesis│
-                 │                     └─────────────┬──────────────────────┘
-                 │ AST Hot-Patch                     │ Returns RCA & Diff
-                 │ (Verified)                        ▼
- ┌───────────────┴───────────────┐     ┌────────────────────────────────────┐
- │  PORT 8003: MODULE 3 ACTION   │◄────│   PORT 3000: REACT SRE DASHBOARD   │
- │  • Ephemeral Canary Sandbox   │     │  • 6-Stage Incident Tracker        │
- │  • Atomic AST File Patcher    │     │  • Side-by-Side Diff Viewer        │
- │  • Safety Backups & Rollback  │     │  • Load Balancer & Chaos Suites    │
- └───────────────────────────────┘     └────────────────────────────────────┘
-```
+- **GraphRAG + ChromaDB Incident Memory:** Indexes target modules into a `NetworkX` AST call graph (`backend/data/code_graph.json`) to slice only the failing function and its 1-hop dependencies, paired with persistent `ChromaDB` (`all-MiniLM-L6-v2`) similarity retrieval (`distance < 0.30` fast-path for repeat incidents).
+- **Local LLM Surgical Patching & Critic Review:** `DiagnosticAgent` prompts local `OllamaLLM(model="llama3")` with traceback frames, AST-sliced code, module imports, and RAG context, enforces placeholder/syntax checks (`ast.parse`), runs a diff critic pass, and splices repairs strictly over `lineno`–`end_lineno`.
+- **Isolated Shadow Canary Verification:** Before touching live code, `ShadowCanarySandbox` clones the target app into an ephemeral scratch directory, boots an isolated FastAPI `TestClient` against an ephemeral SQLite DB copy, and replays failing HTTP/concurrency/regex probes. Failed patches loop back for self-correction (`MAX_CANARY_RETRIES = 2`) or escalate via LangGraph `interrupt()` and auto-archive to SQLite `audit.db`.
+- **Atomic Multi-Node Self-Healing & Load Balancing:** `remediation_runner.py` (`:8003`) applies lock-guarded `tempfile` + `os.replace()` writes, triggering Uvicorn hot-reload across both Primary (`:8082`) and Replica (`:8084`) ShopStream nodes behind a round-robin health-checking Load Balancer (`:8080`).
+- **Live FinOps, Persistent ChatOps & DB Index Optimizer:**
+  - **FinOps Optimizer:** On-demand `psutil.oneshot()` process RSS/CPU telemetry (`P50`/`P90`/`P99`) with monthly/annual cloud cost-savings estimates and `docker-compose` resource limit overrides.
+  - **Local ChatOps Console:** Formats Slack Block Kit cards persisted locally in `data/chatops_history/` (with optional `SLACK_WEBHOOK_URL` delivery) and per-card persistent acknowledgement (`POST /api/v1/chatops/{alert_id}/ack`).
+  - **SQL Query Index Optimizer:** Inspects `shopstream.db` via `PRAGMA index_list('orders')` and applies safe `CREATE INDEX` migrations.
+  - **Post-Heal Artifacts:** Generates exportable GitHub PR markdown/CLI payloads (`data/github_prs/`) and `pytest` regression tests (`tests/regression/`).
+- **11 Injectable Chaos Fault Archetypes:** Includes `ZeroDivisionError`, Inventory Race Condition, Unbounded Session Heap Leak, Schema `KeyError`, SQLite Connection Leak, Missing Env Var Crash, API Timeout Cascade, DB Deadlock, ReDoS Backtracking, N+1 SQL Query Cascade, and `NoneType` Spec Subscript Crash.
 
 ---
 
-## 🔌 Service Port Allocation Matrix
+## 🏗️ Architecture Overview
 
-| Service | Port | Entrypoint | Responsibility |
-|---|:---:|---|---|
-| **Module 4 Control Gateway** | `8000` | `module_4_control_portal.api.main:app` | Central REST API gateway, active alert cache, SQLite persistent audit trail, Add-On API routes |
-| **Module 2 AI Diagnostics** | `8002` | `module_2_diagnostics.service:app` | Cognitive RCA engine, LangGraph state machine, FAISS vector RAG, Llama 3 inference |
-| **Module 3 Action Engine** | `8003` | `module_3_action_engine.service:app` | Pre-flight Canary Sandbox validation, secure AST file patcher, atomic mutations |
-| **HealOps Load Balancer** | `8080` | `module_4_control_portal.load_balancer.lb_service:app` | Reverse-proxy load balancer with automated health heartbeats and zero-downtime failover |
-| **Target App 3 Primary ("ShopStream")** | `8082` | `target_app_3.main:app` | Production-grade E-Commerce Backend (Node A) with 8 realistic embedded defects |
-| **Target App 3 Replica ("ShopStream")** | `8084` | `target_app_3.replica_runner.py` | Secondary High-Availability Backend (Node B) serving failover customer traffic |
-| **HealOps SRE Command Center (React)** | `3000` | `cd frontend_sre_dashboard && npm run dev` | Modern React 19 + Vite SRE Command Center with cluster topology, diffs, chaos, and FinOps |
-| **ShopStream Storefront (React)** | `3001` | `cd frontend_shopstream && npm run dev` | Modern React 19 + Vite Luxury E-Commerce Storefront routed through Load Balancer (:8080) |
+```mermaid
+flowchart LR
+    U["Storefront & Chaos UI (:3001)"] --> LB["Load Balancer (:8080)"]
+    LB --> NA["ShopStream Primary (:8082)"]
+    LB --> NB["ShopStream Replica (:8084)"]
 
----
+    NA & NB -- "Alert Payload (POST /api/v1/alerts/)" --> GW["Control Gateway (:8000)"]
+    PROM["Prometheus / Module 1 (:8001)"] -. "Alertmanager Webhook" .-> GW
 
-## ⚡ The 6-Stage Autonomous Remediation Lifecycle
+    GW -- "POST /diagnose" --> DIAG["AI Diagnostics (:8002)"]
+    subgraph GraphRAG["LangGraph StateGraph"]
+        VS["ChromaDB + MiniLM"] --> FP{"Fast-Path? (<0.30)"}
+        FP -- "Miss" --> AST["NetworkX AST Slicer + Ollama llama3"]
+        FP -- "Hit" --> CAN["Shadow Canary Sandbox"]
+        AST --> CAN
+        CAN -- "Retry (<2)" --> AST
+        CAN -- "Escalate" --> INT["LangGraph interrupt()"]
+    end
+    DIAG --- GraphRAG
 
-Every incident progresses through a transparent, fully explainable 6-stage timeline:
+    DIAG -- "Callback (/api/v1/diagnostics/)" --> GW
+    GW -- "POST /api/v1/execute" --> ACT["Action Engine (:8003)"]
+    ACT -- "Atomic os.replace() + Hot-Reload" --> NA & NB
 
-```
-🚨 1. Triggered  ──►  📡 2. Ingested  ──►  🧠 3. Diagnosis  ──►  🔍 4. Fix Synthesized  ──►  ⚡ 5. Patching  ──►  ✅ 6. Self-Healed
+    GW --> DB[("SQLite audit.db")]
+    GW --> UI["React SRE Command Center (:3000)"]
 ```
 
-1. **🚨 1. ALERT_TRIGGERED**: Telemetry sensor detects an unhandled runtime exception or SLA threshold breach.
-2. **📡 2. ALERT_SHOWN / INGESTED**: Module 4 Control Gateway registers incident and initializes asynchronous pipeline.
-3. **🧠 3. DIAGNOSIS**: LangGraph agentic state machine correlates error stack traces against FAISS SRE runbooks and queries Llama 3 for root cause.
-4. **🔍 4. FIX_NEEDED**: Surgical AST patch is generated and evaluated against the Autonomous Policy Gate (Confidence $\ge 0.70$ approves zero-touch).
-5. **⚡ 5. FIXING**: Ephemeral Shadow Canary Sandbox verifies zero syntax regressions; Action Engine applies atomic patch to disk.
-6. **✅ 6. DONE**: Target service restored with zero downtime. Verified incident signature permanently indexed into vector RAG.
+### 6-Stage Autonomous Remediation Pipeline
+
+1. **Detected (`ALERT_TRIGGERED`)** — Target service or telemetry hook dispatches structured error payload.
+2. **Triaged (`ALERT_SHOWN`)** — Gateway deduplicates active alerts and initializes pipeline state.
+3. **RAG Diagnosis (`DIAGNOSIS`)** — LangGraph queries ChromaDB (`k=2`) and runs AST GraphRAG + Llama 3 RCA.
+4. **AST Synthesized (`FIX_NEEDED`)** — Candidate function patch passes `ast.parse()`, placeholder checks, and line-range splicing.
+5. **Canary Sandbox (`FIXING`)** — Isolated `TestClient` executes compilation, baseline health, and fault-replay probes.
+6. **Live Healed (`DONE`)** — Action Engine atomically patches disk; both nodes reload; fix is indexed into ChromaDB and logged in `audit.db`.
 
 ---
 
-## 🚀 Advanced Next-Gen Platform Features
+## 🧰 Tech Stack
 
-### 1. 🧪 Ephemeral Shadow Canary Sandbox
-* **Pre-Flight Safety Gate**: Before modifying live code, the candidate patch is copied to an isolated scratch sandbox (`data/canary_sandbox/`).
-* **AST Integrity Validation**: Verifies Python compilation, node validity, and function declarations.
-* **Auto-Cleanup**: Automatically purges all ephemeral sandbox files upon completion, guaranteeing zero leftover artifacts.
-
-### 2. 🐙 Autonomous GitHub Pull Request (PR) Generator
-* **CI/CD Codebase Persistence**: Converts container hot-patches into permanent, reviewable GitHub PRs.
-* **Full XAI Documentation**: Formats PR title, markdown description, target line numbers, latency metrics, and 1-click `gh pr create` CLI commands.
-
-### 3. 📝 Automated Regression Unit-Test Generator
-* **CI/CD Lock-In**: Automatically synthesizes companion `pytest` test files (`tests/regression/test_regression_<id>.py`) asserting the edge-case is handled.
-* **Prevention**: Ensures developers can never accidentally reintroduce the bug in future releases.
-
-### 4. 🔮 Predictive Early-Warning Anomaly Detection
-* **Slope Derivative Analysis ($dM/dt$)**: Evaluates telemetry rate-of-change (RAM growth, connection pool saturation).
-* **Time-to-Exhaustion (TTE)**: Forecasts outages before SLA thresholds breach (e.g. *"Memory leak detected: breach in ~14.2 minutes"*).
-
-### 5. 💥 Native Chaos Engineering & GameDay Suite
-* **Interactive Control Center**: Built directly into the Control Portal dashboard.
-* **Injectable Faults**: 1-click injection of Coupon crashes, Product crashes, Memory leaks, Schema mismatches, DB connection exhaustion, and artificial network latency.
-
-### 6. 💰 FinOps & Cloud Resource Right-Sizer
-* **Cloud Cost Reduction**: Analyzes real container $P_{50}, P_{90}, P_{99}$ memory & CPU utilization.
-* **Cost Calculator**: Computes exact monthly dollar waste vs allocated limits and outputs production-ready `docker-compose.yml` resource limit overrides with 30% safety headroom.
-
-### 7. 💬 Interactive ChatOps SRE Bot (Slack / Discord / Teams)
-* **Mobile Incident Management**: Formats Slack Block Kit and Discord embed JSON cards with status pills, root-cause summaries, side-by-side diff code snippets, and 1-click execution buttons.
-
-### 8. 🗄️ Automated Database Query & Index Optimizer
-* **Index Audit**: Analyzes SQLite execution plans (`EXPLAIN QUERY PLAN`) to identify unindexed full table scans.
-* **1-Click Acceleration**: Suggests and executes safe `CREATE INDEX` migrations, reducing query latency by up to **92%**.
-
-### 9. 🔑 Automated Secret & Environment Variable Recovery
-* **Startup Crash Prevention**: Audits required configuration keys (e.g. `PAYMENT_SECRET_KEY`) and hot-injects defensive fallback secrets to prevent `CrashLoopBackOff`.
+| Category | Technologies & Versions (Verified in Repo) |
+|---|---|
+| **Backend & APIs** | Python `3.10+`, FastAPI `0.141.1`, Uvicorn `0.52.1`, Pydantic Settings `2.15.0`, HTTPX `0.28.1` |
+| **Frontend Dashboards** | React `19.3.1`, Vite `8.3.5`, Tailwind CSS `4.3.3`, Lucide React `1.63.0` |
+| **AI / LLM & GraphRAG** | LangGraph `1.2.11` (`MemorySaver`, `interrupt`), Ollama (`llama3`), `langchain-ollama` `1.1.0`, NetworkX `3.6.1`, Python `ast` |
+| **Vector Store & Embeddings** | ChromaDB `1.5.9`, `langchain-chroma` `1.1.0`, `sentence-transformers` `5.7.0` (`all-MiniLM-L6-v2`) |
+| **Observability & Infra** | Prometheus (`prom/prometheus`), `prometheus-client` `0.26.0`, `psutil` `7.2.2`, Docker SDK `7.2.0`, Docker Compose |
+| **Database & Storage** | SQLite (WAL mode for `shopstream.db`, `audit.db`, `chroma.sqlite3`), JSON state artifacts (`code_graph.json`, ChatOps/PR logs) |
 
 ---
 
-## 🛠️ Quickstart Guide
+## 📁 Project Directory Structure
 
-### 1. Clone & Set Up Virtual Environment
+```text
+HealOps/
+├── backend/
+│   ├── module_1_telemetry/         # Alertmanager webhook receiver (:8001) & Prometheus config
+│   ├── module_2_diagnostics/       # LangGraph orchestrator, DiagnosticAgent, AST GraphRAG & ChromaDB (:8002)
+│   ├── module_3_action_engine/     # Isolated patch executor, remediation_runner (:8003) & Docker SDK wrapper
+│   └── module_4_control_portal/    # Gateway API (:8000), Load Balancer (:8080), & Streamlit portal
+├── common/                         # Shared config, schemas, ShadowCanarySandbox, FinOps, ChatOps, DB & PR helpers
+├── target_app_3/                   # ShopStream FastAPI storefront (Primary :8082 & Replica :8084) with 11 faults
+├── frontend_sre_dashboard/         # React 19 + Vite SRE Command Center (:3000)
+├── frontend_shopstream/            # React 19 + Vite Storefront UI + Chaos Injection HUD (:3001)
+├── tests/                          # Unit & auto-generated regression tests
+├── docker-compose.yml              # Optional Prometheus (:9090) & Ollama (:11434) containers
+├── pyproject.toml                  # Ruff & Pyright configuration
+├── .env.example                    # Environment variable template
+├── start_all_windows.ps1           # Launches all 8 service windows on Windows
+├── start_all_tabs.ps1              # Launches services in Windows Terminal tabs
+└── stop_all.ps1                    # Stops all HealOps processes
+```
 
-```bash
-git clone https://github.com/your-org/HealOps.git
+---
+
+## ⚙️ Prerequisites & Quickstart Setup
+
+### Prerequisites
+- **Python 3.10+** (tested on Python 3.13)
+- **Node.js 18+** & **npm** (for the React frontends)
+- **Ollama** installed locally (or via `docker-compose.yml`) with `llama3` pulled:
+  ```bash
+  ollama pull llama3
+  ```
+- **Docker** *(optional)* — only needed if running `docker-compose.yml` (`prom/prometheus`, `ollama/ollama`) or container actions via `DockerSDKClient`.
+
+### 1. Clone & Create Virtual Environment
+
+```powershell
+git clone https://github.com/Pranav-032/HealOps.git
 cd HealOps
 
-# Create and activate virtual environment (Windows PowerShell)
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-
-# Install core dependencies
-pip install -r module_4_control_portal/requirements.txt
-pip install -r module_2_diagnostics/requirements.txt
-pip install -r module_3_action_engine/requirements.txt
-pip install -r target_app_3/requirements.txt
 ```
 
-### 2. Configure Environment (`.env`)
+### 2. Install Python & Frontend Dependencies
 
-Copy `.env.example` to `.env`:
-```ini
-MODULE_1_TELEMETRY_URL=http://localhost:8001
-MODULE_2_DIAGNOSTICS_URL=http://localhost:8002/api/v1/diagnose/
-MODULE_3_ACTION_ENGINE_URL=http://localhost:8003/api/v1/execute
-CONTROL_GATEWAY_URL=http://localhost:8000/api/v1
-GROQ_API_KEY=your_groq_or_llama3_key_here
-```
-
-### 3. Launch All Services (1-Click)
-
-#### Option A: Windows Terminal (Single Window with 5 Named Tabs)
 ```powershell
+pip install -r backend/module_1_telemetry/requirements.txt
+pip install -r backend/module_2_diagnostics/requirements.txt
+pip install -r backend/module_3_action_engine/requirements.txt
+pip install -r backend/module_4_control_portal/requirements.txt
+pip install -r target_app_3/requirements.txt
+
+cd frontend_sre_dashboard; npm install; cd ..
+cd frontend_shopstream; npm install; cd ..
+```
+
+### 3. Configure Environment & Start Services
+
+```powershell
+copy .env.example .env
+# Ensure Ollama Desktop or `ollama serve` is running on http://localhost:11434
+
+# Launch all 8 services in separate Windows consoles:
+.\start_all_windows.ps1
+# Or in Windows Terminal tabs:
 .\start_all_tabs.ps1
 ```
 
-#### Option B: Separate Console Windows (5 Independent Desktop Consoles)
-```powershell
-.\start_all_windows.ps1
+Optional infrastructure containers (Prometheus `:9090` + Ollama `:11434`):
+```bash
+docker compose up -d
 ```
 
-### 4. Access Dashboards & Services
-
-* **HealOps React SRE Command Center:** [http://localhost:3000](http://localhost:3000) *(Interactive incident graph, AST diff viewer, chaos triggers)*
-* **ShopStream Storefront UI:** [http://localhost:3001](http://localhost:3001) *(E-Commerce shopping portal)*
-* **HealOps Streamlit Control Portal:** [http://localhost:8501](http://localhost:8501) *(Python control portal)*
-* **Control Gateway Swagger Docs:** [http://localhost:8000/docs](http://localhost:8000/docs)
-* **ShopStream Backend Direct:** [http://localhost:8082](http://localhost:8082)
-
-### 5. Stop All Services (1-Click)
-
+To stop all local processes cleanly:
 ```powershell
 .\stop_all.ps1
 ```
 
 ---
 
-## 🎯 30-Second Demonstration Script for Judges / Professors
+## 🔐 Environment Variables
 
-1. Open the **ShopStream Storefront** at `http://localhost:8082`.
-2. Add any item to the cart, click Checkout, enter coupon **`FLASH100`**, and click Apply.
-3. Open `target_app_3/main.py` at **Line 389** in VS Code:
-   ```python
-   # Line 389 Before:
-   fee_adjustment = cart_total / discount_multiplier  # Crashes: discount_multiplier == 0
-   ```
-4. Watch the **HealOps Control Portal** at `http://localhost:8501`:
-   - Real-time telemetry detects the 500 error spike.
-   - The 6-stage lifecycle transitions smoothly through Diagnosis and Shadow Canary verification.
-   - The patch is applied in **< 20 milliseconds**.
-5. Switch to **Tab 3 ("🧪 Canary Sandbox & GitHub PRs")**:
-   - Show the Canary verification pass: `0 syntax errors, AST intact, ephemeral sandbox purged`.
-   - Show the auto-generated **GitHub Pull Request** ready to merge.
-6. Re-inspect `target_app_3/main.py` at **Line 389**:
-   ```python
-   # Line 389 After (Patched by HealOps):
-   if discount_multiplier == 0:
-       return 0.0
-   fee_adjustment = cart_total / discount_multiplier
-   ```
-   *The storefront checkout is now operating normally with zero downtime!*
+All configuration defaults are managed in `common/config.py` and templated in [`.env.example`](.env.example):
+
+| Variable | Default / Example | Purpose |
+|---|---|---|
+| `OLLAMA_HOST` / `OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama inference server URL |
+| `OLLAMA_MODEL` / `MODEL_NAME` | `llama3` | Local LLM model for RCA & patch synthesis |
+| `CHROMA_DB_DIR` | `./backend/module_2_diagnostics/data/chroma_db` | Persistent ChromaDB directory |
+| `PROMETHEUS_URL` | `http://localhost:9090` | Prometheus server URL |
+| `DOCKER_SOCKET_PATH` | `npipe:////./pipe/docker_engine` | Docker socket/pipe URI |
+| `MODULE_1_TELEMETRY_URL` | `http://localhost:8001` | Telemetry webhook microservice |
+| `MODULE_2_DIAGNOSTICS_URL` | `http://localhost:8002/diagnose` | AI Diagnostics endpoint |
+| `MODULE_3_ACTION_ENGINE_URL` | `http://localhost:8003/api/v1/execute` | Action Engine patch endpoint |
+| `MODULE_4_CONTROL_PORTAL_URL` | `http://localhost:8000/api/v1/alerts/` | Gateway alert ingestion URL |
+| `MODULE_4_DIAGNOSTICS_CALLBACK_URL` | `http://localhost:8000/api/v1/diagnostics/` | Gateway diagnostics callback URL |
+| `SHOPSTREAM_PORT` | `8082` | Target app port (`8084` for `replica_runner.py`) |
+| `SLACK_WEBHOOK_URL` | *(empty)* | Optional external Slack webhook for ChatOps cards |
+| `LOG_LEVEL` | `INFO` | Service logging verbosity |
 
 ---
 
-## 📜 License
+## 🚀 Usage / Demo Flow
 
-MIT License. Designed and engineered for Autonomous DevOps & Cloud Reliability.
+1. Open the **ShopStream Storefront** at `http://localhost:3001` (routed via Load Balancer `http://localhost:8080`) and the **SRE Command Center** at `http://localhost:3000`.
+2. Click **Reset Codebase to Baseline** in the Chaos HUD to guarantee all 11 faults are active on both Node A (`:8082`) and Node B (`:8084`).
+3. Inject any fault (for example, **Fault 1: `FLASH100` Coupon Crash** or **Fault 11: Dell XPS 15 `NoneType` Specs Crash**).
+4. Watch the **SRE Command Center (`:3000`)**:
+   - The 6-stage pipeline advances chronologically (`Detected → Triaged → RAG Diagnosis → AST Synthesized → Canary Sandbox → Live Healed`).
+   - Expand the **AST Dual-Pane Diff** and **Executive & SRE Summary Card** to inspect the exact line-range splice and all 5 Canary probe latencies.
+   - Explore the **Load Balancer**, **FinOps Memory Optimizer** (`psutil.oneshot` telemetry), and **ChatOps & SQL Profiler** tabs.
+5. Verify both Node A (`:8082`) and Node B (`:8084`) return `HTTP 200` on the previously failing endpoint.
+
+---
+
+## 👤 Author & License
+
+**Pranav Kanade** — GitHub: [@Pranav-032](https://github.com/Pranav-032)
+
+Released under the [MIT License](https://opensource.org/licenses/MIT).

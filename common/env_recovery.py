@@ -20,7 +20,7 @@ _EXAMPLE_ENV_FILE = os.path.normpath(
 STANDARD_REQUIRED_KEYS = {
     "PAYMENT_SECRET_KEY": "sandbox_live_secret_healops_recovered_key",
     "API_SECRET_KEY": "default_development_secret_key_healops",
-    "DATABASE_URL": "sqlite:///d:/HealOps/target_app_3/store.db",
+    "DATABASE_URL": "sqlite:///d:/HealOps/target_app_3/shopstream.db",
     "APP_ENV": "production",
 }
 

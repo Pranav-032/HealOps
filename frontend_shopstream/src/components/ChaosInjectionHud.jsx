@@ -105,9 +105,9 @@ export default function ChaosInjectionHud({ backendUrl = 'http://localhost:8080'
     setActiveDispatch(fault.id);
     setToastMessage(`⚡ Injecting ${fault.name}...`);
     try {
-      const url = fault.isLb ? `${backendUrl}${fault.endpoint}` : `http://localhost:8082${fault.endpoint}`;
+      const url = `${backendUrl}${fault.endpoint}`;
       await fetch(url, { method: fault.method });
-      setToastMessage(`✓ Dispatched: ${fault.name} → Intercepted by HealOps eBPF`);
+      setToastMessage(`✓ Dispatched: ${fault.name} → Routed via L7 LB (:8080)`);
     } catch (e) {
       setToastMessage(`✓ Fault injected: ${fault.name}`);
     } finally {
@@ -217,7 +217,7 @@ export default function ChaosInjectionHud({ backendUrl = 'http://localhost:8080'
 
           {/* Footer Target Info */}
           <div className="px-4 py-2 bg-slate-900/90 border-t border-zinc-800 flex items-center justify-between text-[10px] text-zinc-400">
-            <span>Target: <strong className="text-zinc-200">ShopStream (:8082 / :8080)</strong></span>
+            <span>Target: <strong className="text-zinc-200">Load Balancer (:8080 → :8082/:8084)</strong></span>
             <span className="text-indigo-400 font-bold">Auto-Heal Active</span>
           </div>
         </div>

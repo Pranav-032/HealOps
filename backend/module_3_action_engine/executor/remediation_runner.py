@@ -1,5 +1,7 @@
 import logging
 import os
+import tempfile
+import threading
 import time
 import uuid
 
@@ -17,11 +19,43 @@ app = FastAPI(
 # Workspace root guard (Windows path normalisation)
 WORKSPACE_ROOT = os.path.normcase(os.path.abspath("D:\\HealOps"))
 
+# Thread lock serializing file patches so concurrent threads cannot interleave writes
+_FILE_WRITE_LOCK = threading.Lock()
+
+
+def _atomic_write_text(abs_path: str, content: str) -> None:
+    """Writes content to a same-directory temp file, fsyncs, and atomically replaces abs_path."""
+    target_dir = os.path.dirname(abs_path)
+    os.makedirs(target_dir, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_dir,
+            prefix=".healops_patch_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(content)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
 
 class ExecutionPayload(BaseModel):
     """Payload expected from Module 4 /execution/approve."""
     file_path: str
     proposed_code_fix: str
+    alert_type: str = "UNKNOWN"
 
 
 @app.get("/health")
@@ -72,6 +106,7 @@ def execute_remediation(payload: ExecutionPayload):
         canary_report = ShadowCanarySandbox.verify_patch(
             target_file=abs_path,
             proposed_code_fix=payload.proposed_code_fix,
+            alert_type=payload.alert_type,
         )
 
         if not canary_report.get("verified"):
@@ -81,11 +116,9 @@ def execute_remediation(payload: ExecutionPayload):
                 detail=f"Shadow Canary Sandbox rejected patch: {canary_report.get('verification_note')}"
             )
 
-        # Ensure parent directory exists (safety)
-        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-
-        with open(abs_path, "w", encoding="utf-8") as f:
-            f.write(payload.proposed_code_fix)
+        # Guard patch write with lock and perform atomic replacement
+        with _FILE_WRITE_LOCK:
+            _atomic_write_text(abs_path, payload.proposed_code_fix)
 
         elapsed_ms = round((time.monotonic() - t_start) * 1000, 2)
         exec_id = f"exec-{uuid.uuid4().hex[:8]}"

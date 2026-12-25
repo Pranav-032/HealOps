@@ -1,59 +1,265 @@
 """
 HealOps FinOps & Cloud Resource Right-Sizing Optimizer.
-Analyzes container memory & CPU utilization trajectories, calculates P50/P90/P99 actual load,
-estimates monthly cloud infrastructure cost waste, and recommends optimal container resource limits.
+Samples live process RSS memory & non-blocking CPU utilization via cached `psutil`
+handles (`proc.oneshot()`), tracks a rolling 20-sample window per service,
+estimates monthly cloud waste, and outputs optimal container resource limits.
 """
+from __future__ import annotations
+
+from collections import deque
 import logging
+import os
+import threading
+import time
 from typing import Any
+
+import psutil
 
 logger = logging.getLogger("healops.finops_optimizer")
 
 # Standard Cloud Pricing Reference (AWS EC2 / Fargate / GCP Cloud Run average)
-RAM_COST_PER_GB_MONTH = 3.65    # ~$0.005 / GB-hr
+RAM_COST_PER_GB_MONTH = 3.65     # ~$0.005 / GB-hr
 CPU_COST_PER_VCPU_MONTH = 29.20  # ~$0.040 / vCPU-hr
+
+# Per-service baseline container allocations & port/cmdline discovery hints
+_SERVICE_PROFILES: dict[str, dict[str, Any]] = {
+    "target_app_3_shopstream": {
+        "ports": {8082, 8084},
+        "cmdline_hints": ("target_app_3", "8082", "replica_runner"),
+        "baseline_ram_mb": 512.0,
+        "baseline_cpus": 1.0,
+    },
+    "target_app_3_replica": {
+        "ports": {8084},
+        "cmdline_hints": ("replica_runner", "8084"),
+        "baseline_ram_mb": 512.0,
+        "baseline_cpus": 1.0,
+    },
+    "healops_gateway": {
+        "ports": {8000},
+        "cmdline_hints": ("module_4_control_portal", "8000"),
+        "baseline_ram_mb": 512.0,
+        "baseline_cpus": 1.0,
+        "allow_inproc_fallback": True,
+    },
+    "healops_diagnostics": {
+        "ports": {8002},
+        "cmdline_hints": ("module_2_diagnostics", "8002"),
+        "baseline_ram_mb": 2048.0,
+        "baseline_cpus": 2.0,
+    },
+    "ai_diagnostics": {
+        "ports": {8002},
+        "cmdline_hints": ("module_2_diagnostics", "8002"),
+        "baseline_ram_mb": 2048.0,
+        "baseline_cpus": 2.0,
+    },
+    "healops_action_engine": {
+        "ports": {8003},
+        "cmdline_hints": ("module_3_action_engine", "remediation_runner", "8003"),
+        "baseline_ram_mb": 512.0,
+        "baseline_cpus": 1.0,
+    },
+}
 
 
 class FinOpsOptimizer:
-    """Calculates P99 container resource utilization and outputs optimal cost-saving limits."""
+    """Calculates P99 container resource utilization from live psutil process telemetry."""
+
+    _LOCK = threading.Lock()
+    _PROC_CACHE: dict[str, list[psutil.Process]] = {}
+    _RAM_HISTORY: dict[str, deque[float]] = {}
+    _CPU_HISTORY: dict[str, deque[float]] = {}
+
+    @classmethod
+    def _discover_processes(cls, service_name: str, profile: dict[str, Any]) -> list[psutil.Process]:
+        """Resolves listening local PID(s) by TCP port first, with lightweight cmdline fallback."""
+        ports: set[int] = set(profile.get("ports") or ())
+        hints: tuple[str, ...] = tuple(h.lower() for h in (profile.get("cmdline_hints") or ()))
+
+        found: dict[int, psutil.Process] = {}
+
+        if ports:
+            try:
+                for conn in psutil.net_connections(kind="inet"):
+                    if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port in ports and conn.pid:
+                        if conn.pid not in found:
+                            try:
+                                proc = psutil.Process(conn.pid)
+                                # Prime non-blocking CPU delta counter once on discovery
+                                proc.cpu_percent(interval=None)
+                                found[conn.pid] = proc
+                            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                                pass
+            except (psutil.AccessDenied, OSError):
+                pass
+
+        # Fallback to current process for in-proc Gateway if socket lookup is restricted
+        if not found and profile.get("allow_inproc_fallback"):
+            try:
+                proc = psutil.Process(os.getpid())
+                proc.cpu_percent(interval=None)
+                found[proc.pid] = proc
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        # Last-resort targeted cmdline check only when listening port wasn't found
+        if not found and hints:
+            for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+                try:
+                    pname = (proc.info.get("name") or "").lower()
+                    if "python" not in pname and "uvicorn" not in pname:
+                        continue
+                    cmd = " ".join(proc.info.get("cmdline") or ()).lower()
+                    if any(h in cmd for h in hints):
+                        proc.cpu_percent(interval=None)
+                        found[proc.pid] = proc
+                        break
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+
+        return list(found.values())
+
+    @classmethod
+    def _sample_live_process(cls, service_name: str, profile: dict[str, Any]) -> dict[str, Any]:
+        """Reads cached Process handles via `proc.oneshot()` in < 2 ms without blocking."""
+        t0 = time.perf_counter()
+        with cls._LOCK:
+            cached = cls._PROC_CACHE.get(service_name, [])
+            alive: list[psutil.Process] = []
+            for proc in cached:
+                try:
+                    if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                        alive.append(proc)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+
+            if not alive:
+                alive = cls._discover_processes(service_name, profile)
+                cls._PROC_CACHE[service_name] = alive
+
+            if not alive:
+                return {
+                    "live": False,
+                    "pids": [],
+                    "rss_mb": None,
+                    "cpu_vcpus": None,
+                    "sampling_latency_ms": round((time.perf_counter() - t0) * 1000, 3),
+                }
+
+            total_rss_bytes = 0
+            total_cpu_pct = 0.0
+            active_pids: list[int] = []
+
+            for proc in alive:
+                try:
+                    with proc.oneshot():
+                        mem = proc.memory_info()
+                        cpu_pct = proc.cpu_percent(interval=None)
+                    total_rss_bytes += int(mem.rss)
+                    total_cpu_pct += float(cpu_pct or 0.0)
+                    active_pids.append(proc.pid)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+
+            if not active_pids:
+                cls._PROC_CACHE.pop(service_name, None)
+                return {
+                    "live": False,
+                    "pids": [],
+                    "rss_mb": None,
+                    "cpu_vcpus": None,
+                    "sampling_latency_ms": round((time.perf_counter() - t0) * 1000, 3),
+                }
+
+            rss_mb = round(total_rss_bytes / (1024.0 * 1024.0), 2)
+            # Convert percentage of single core into vCPU cores (floor 0.02 for active daemon)
+            cpu_vcpus = round(max(total_cpu_pct / 100.0, 0.02), 3)
+
+            ram_hist = cls._RAM_HISTORY.setdefault(service_name, deque(maxlen=20))
+            cpu_hist = cls._CPU_HISTORY.setdefault(service_name, deque(maxlen=20))
+            ram_hist.append(rss_mb)
+            cpu_hist.append(cpu_vcpus)
+
+            return {
+                "live": True,
+                "pids": active_pids,
+                "rss_mb": rss_mb,
+                "cpu_vcpus": cpu_vcpus,
+                "ram_samples": list(ram_hist),
+                "cpu_samples": list(cpu_hist),
+                "sampling_latency_ms": round((time.perf_counter() - t0) * 1000, 3),
+            }
 
     @classmethod
     def analyze_service_resources(
         cls,
         service_name: str = "target_app_3_shopstream",
-        allocated_ram_mb: float = 2048.0,
-        allocated_cpus: float = 2.0,
+        allocated_ram_mb: float | None = None,
+        allocated_cpus: float | None = None,
         observed_samples_ram: list[float] | None = None,
         observed_samples_cpu: list[float] | None = None,
     ) -> dict[str, Any]:
         """
-        Calculates P99 resource demand, waste vs allocation, and cloud dollar savings.
+        Calculates P50/P90/P99 resource demand, cloud waste vs allocation, and cost savings
+        from live on-demand `psutil` telemetry.
         """
-        # Default realistic telemetry profile if none passed
-        ram_samples = observed_samples_ram or [
-            180.0, 195.0, 210.0, 240.0, 285.0, 310.0, 260.0, 290.0, 340.0, 320.0
-        ]
-        cpu_samples = observed_samples_cpu or [
-            0.15, 0.18, 0.22, 0.35, 0.45, 0.30, 0.25, 0.40, 0.52, 0.38
-        ]
+        profile = _SERVICE_PROFILES.get(
+            service_name,
+            {
+                "ports": set(),
+                "cmdline_hints": (service_name.lower(),),
+                "baseline_ram_mb": 512.0,
+                "baseline_cpus": 1.0,
+            },
+        )
+        effective_alloc_ram = float(
+            allocated_ram_mb if allocated_ram_mb is not None else profile["baseline_ram_mb"]
+        )
+        effective_alloc_cpus = float(
+            allocated_cpus if allocated_cpus is not None else profile["baseline_cpus"]
+        )
+
+        if observed_samples_ram is not None and observed_samples_cpu is not None:
+            ram_samples = list(observed_samples_ram)
+            cpu_samples = list(observed_samples_cpu)
+            sample_meta = {
+                "live": False,
+                "pids": [],
+                "rss_mb": ram_samples[-1] if ram_samples else None,
+                "cpu_vcpus": cpu_samples[-1] if cpu_samples else None,
+                "sampling_latency_ms": 0.0,
+            }
+            telemetry_source = "caller_samples"
+        else:
+            sample_meta = cls._sample_live_process(service_name, profile)
+            if sample_meta["live"]:
+                ram_samples = sample_meta["ram_samples"]
+                cpu_samples = sample_meta["cpu_samples"]
+                telemetry_source = "psutil.oneshot"
+            else:
+                ram_samples = [round(effective_alloc_ram * 0.15, 2)]
+                cpu_samples = [0.05]
+                telemetry_source = "process_not_detected"
 
         sorted_ram = sorted(ram_samples)
         sorted_cpu = sorted(cpu_samples)
 
-        p50_ram = sorted_ram[int(len(sorted_ram) * 0.50)]
-        p90_ram = sorted_ram[int(len(sorted_ram) * 0.90)]
+        p50_ram = sorted_ram[min(int(len(sorted_ram) * 0.50), len(sorted_ram) - 1)]
+        p90_ram = sorted_ram[min(int(len(sorted_ram) * 0.90), len(sorted_ram) - 1)]
         p99_ram = sorted_ram[-1]
 
-        p50_cpu = sorted_cpu[int(len(sorted_cpu) * 0.50)]
-        p90_cpu = sorted_cpu[int(len(sorted_cpu) * 0.90)]
+        p50_cpu = sorted_cpu[min(int(len(sorted_cpu) * 0.50), len(sorted_cpu) - 1)]
+        p90_cpu = sorted_cpu[min(int(len(sorted_cpu) * 0.90), len(sorted_cpu) - 1)]
         p99_cpu = sorted_cpu[-1]
 
-        # Recommended limits: P99 peak + 30% safety buffer
-        recommended_ram_mb = round(p99_ram * 1.30, 0)
+        # Recommended limits: P99 peak + 30% safety buffer (with sane container floor)
+        recommended_ram_mb = max(round(p99_ram * 1.30, 0), 128.0)
         recommended_cpus = round(max(p99_cpu * 1.30, 0.25), 2)
 
         # Current vs Recommended Monthly Costs
-        current_ram_cost = (allocated_ram_mb / 1024.0) * RAM_COST_PER_GB_MONTH
-        current_cpu_cost = allocated_cpus * CPU_COST_PER_VCPU_MONTH
+        current_ram_cost = (effective_alloc_ram / 1024.0) * RAM_COST_PER_GB_MONTH
+        current_cpu_cost = effective_alloc_cpus * CPU_COST_PER_VCPU_MONTH
         current_total_monthly = round(current_ram_cost + current_cpu_cost, 2)
 
         opt_ram_cost = (recommended_ram_mb / 1024.0) * RAM_COST_PER_GB_MONTH
@@ -70,8 +276,16 @@ class FinOpsOptimizer:
 
         return {
             "service_name": service_name,
-            "allocated_ram_mb": allocated_ram_mb,
-            "allocated_cpus": allocated_cpus,
+            "live_telemetry": bool(sample_meta["live"]),
+            "telemetry_source": telemetry_source,
+            "pid": sample_meta["pids"][0] if sample_meta["pids"] else None,
+            "pids": sample_meta["pids"],
+            "current_rss_mb": sample_meta["rss_mb"] if sample_meta["rss_mb"] is not None else p99_ram,
+            "current_cpu_vcpus": sample_meta["cpu_vcpus"] if sample_meta["cpu_vcpus"] is not None else p99_cpu,
+            "sample_count": len(ram_samples),
+            "sampling_latency_ms": sample_meta["sampling_latency_ms"],
+            "allocated_ram_mb": effective_alloc_ram,
+            "allocated_cpus": effective_alloc_cpus,
             "p50_ram_mb": p50_ram,
             "p90_ram_mb": p90_ram,
             "p99_ram_mb": p99_ram,

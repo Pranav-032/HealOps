@@ -34,6 +34,11 @@ def main():
             f'title [1] HealOps Gateway (8000) && color 0B && "{PYTHON_EXE}" -m uvicorn backend.module_4_control_portal.api.main:app --port 8000 --reload --reload-dir backend/module_4_control_portal',
         ),
         (
+            "1b. Telemetry Ingest [Port 8001]",
+            WORKSPACE,
+            f'title [1b] HealOps Telemetry (8001) && color 03 && "{PYTHON_EXE}" -m uvicorn backend.module_1_telemetry.app:app --port 8001 --reload --reload-dir backend/module_1_telemetry',
+        ),
+        (
             "2. AI Diagnostics [Port 8002]",
             WORKSPACE,
             f'title [2] AI Diagnostics (8002) && color 0D && "{PYTHON_EXE}" -m uvicorn backend.module_2_diagnostics.service:app --port 8002 --reload --reload-dir backend/module_2_diagnostics',

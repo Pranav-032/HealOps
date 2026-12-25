@@ -72,6 +72,17 @@ class DiagnosticResult(BaseModel):
         default_factory=dict,
         description="Extra parameters for Docker SDK or file executor"
     )
+    alert_type: str | None = Field(default=None, description="Alert type / signature")
+    target_function: str | None = Field(default=None, description="AST-isolated target function name")
+    lineno: int | None = Field(default=None, description="Start line of spliced AST node")
+    end_lineno: int | None = Field(default=None, description="End line of spliced AST node")
+    patched_function_code: str | None = Field(default=None, description="Repaired single-function snippet")
+    validation_passed: bool | None = Field(default=None, description="Whether isolated canary & AST gate passed")
+    validation_error: str | None = Field(default=None, description="Canary rejection reason if failed")
+    canary_report: dict[str, Any] | None = Field(default=None, description="Full isolated canary probe report")
+    needs_human_intervention: bool = Field(default=False, description="True if escalated to human SRE")
+    escalation_payload: dict[str, Any] | None = Field(default=None, description="Structured LangGraph interrupt payload")
+    retry_count: int = Field(default=0, description="Number of canary self-correction retries performed")
     timestamp: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
         description="UTC timestamp when this diagnosis was produced"

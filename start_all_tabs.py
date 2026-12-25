@@ -41,6 +41,10 @@ def main():
             "new-tab", "--title", "Gateway-8000", "-d", WORKSPACE,
             "cmd.exe", "/k", f'title Gateway-8000 && "{PYTHON_EXE}" -m uvicorn backend.module_4_control_portal.api.main:app --port 8000 --reload --reload-dir backend/module_4_control_portal',
             ";",
+            # Tab 1b: Telemetry Service
+            "new-tab", "--title", "Telemetry-8001", "-d", WORKSPACE,
+            "cmd.exe", "/k", f'title Telemetry-8001 && "{PYTHON_EXE}" -m uvicorn backend.module_1_telemetry.app:app --port 8001 --reload --reload-dir backend/module_1_telemetry',
+            ";",
             # Tab 2: Diagnostics
             "new-tab", "--title", "Diagnostics-8002", "-d", WORKSPACE,
             "cmd.exe", "/k", f'title Diagnostics-8002 && "{PYTHON_EXE}" -m uvicorn backend.module_2_diagnostics.service:app --port 8002 --reload --reload-dir backend/module_2_diagnostics',
@@ -75,6 +79,7 @@ def main():
         print("Windows Terminal (wt.exe) not found. Opening 8 separate command windows...")
         services = [
             ("Gateway-8000", WORKSPACE, f'"{PYTHON_EXE}" -m uvicorn backend.module_4_control_portal.api.main:app --port 8000 --reload --reload-dir backend/module_4_control_portal'),
+            ("Telemetry-8001", WORKSPACE, f'"{PYTHON_EXE}" -m uvicorn backend.module_1_telemetry.app:app --port 8001 --reload --reload-dir backend/module_1_telemetry'),
             ("Diagnostics-8002", WORKSPACE, f'"{PYTHON_EXE}" -m uvicorn backend.module_2_diagnostics.service:app --port 8002 --reload --reload-dir backend/module_2_diagnostics'),
             ("ActionEngine-8003", WORKSPACE, f'"{PYTHON_EXE}" -m uvicorn backend.module_3_action_engine.service:app --port 8003 --reload --reload-dir backend/module_3_action_engine'),
             ("LoadBalancer-8080", WORKSPACE, f'"{PYTHON_EXE}" -m uvicorn backend.module_4_control_portal.load_balancer.lb_service:app --port 8080 --reload --reload-dir backend/module_4_control_portal/load_balancer'),
