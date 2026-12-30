@@ -25,9 +25,9 @@ CPU_COST_PER_VCPU_MONTH = 29.20  # ~$0.040 / vCPU-hr
 _SERVICE_PROFILES: dict[str, dict[str, Any]] = {
     "target_app_3_shopstream": {
         "ports": {8082, 8084},
-        "cmdline_hints": ("target_app_3", "8082", "replica_runner"),
-        "baseline_ram_mb": 512.0,
-        "baseline_cpus": 1.0,
+        "cmdline_hints": ("target_app_3", "8082", "8084", "replica_runner"),
+        "baseline_ram_mb": 1024.0,
+        "baseline_cpus": 2.0,
     },
     "target_app_3_replica": {
         "ports": {8084},
@@ -45,20 +45,20 @@ _SERVICE_PROFILES: dict[str, dict[str, Any]] = {
     "healops_diagnostics": {
         "ports": {8002},
         "cmdline_hints": ("module_2_diagnostics", "8002"),
-        "baseline_ram_mb": 2048.0,
+        "baseline_ram_mb": 4096.0,
         "baseline_cpus": 2.0,
     },
     "ai_diagnostics": {
         "ports": {8002},
         "cmdline_hints": ("module_2_diagnostics", "8002"),
-        "baseline_ram_mb": 2048.0,
+        "baseline_ram_mb": 4096.0,
         "baseline_cpus": 2.0,
     },
     "healops_action_engine": {
         "ports": {8003},
         "cmdline_hints": ("module_3_action_engine", "remediation_runner", "8003"),
-        "baseline_ram_mb": 512.0,
-        "baseline_cpus": 1.0,
+        "baseline_ram_mb": 384.0,
+        "baseline_cpus": 0.5,
     },
 }
 
@@ -86,15 +86,18 @@ class FinOpsOptimizer:
                         if conn.pid not in found:
                             try:
                                 proc = psutil.Process(conn.pid)
-                                # Prime non-blocking CPU delta counter once on discovery
                                 proc.cpu_percent(interval=None)
                                 found[conn.pid] = proc
+                                for child in proc.children(recursive=True):
+                                    if child.pid not in found:
+                                        child.cpu_percent(interval=None)
+                                        found[child.pid] = child
                             except (psutil.NoSuchProcess, psutil.AccessDenied):
                                 pass
-            except (psutil.AccessDenied, OSError):
+            except Exception:
                 pass
 
-        # Fallback to current process for in-proc Gateway if socket lookup is restricted
+        # Fallback to current process + children for in-proc Gateway if socket lookup is restricted
         if not found and profile.get("allow_inproc_fallback"):
             try:
                 proc = psutil.Process(os.getpid())
@@ -103,7 +106,7 @@ class FinOpsOptimizer:
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
 
-        # Last-resort targeted cmdline check only when listening port wasn't found
+        # Last-resort targeted cmdline check (collect all matching reloader/worker processes)
         if not found and hints:
             for proc in psutil.process_iter(["pid", "name", "cmdline"]):
                 try:
@@ -114,7 +117,10 @@ class FinOpsOptimizer:
                     if any(h in cmd for h in hints):
                         proc.cpu_percent(interval=None)
                         found[proc.pid] = proc
-                        break
+                        for child in proc.children(recursive=True):
+                            if child.pid not in found:
+                                child.cpu_percent(interval=None)
+                                found[child.pid] = child
                 except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                     continue
 
@@ -253,9 +259,9 @@ class FinOpsOptimizer:
         p90_cpu = sorted_cpu[min(int(len(sorted_cpu) * 0.90), len(sorted_cpu) - 1)]
         p99_cpu = sorted_cpu[-1]
 
-        # Recommended limits: P99 peak + 30% safety buffer (with sane container floor)
-        recommended_ram_mb = max(round(p99_ram * 1.30, 0), 128.0)
-        recommended_cpus = round(max(p99_cpu * 1.30, 0.25), 2)
+        # Recommended limits: P99 peak + 25% safety buffer (avoid coarse clamp hiding service differences)
+        recommended_ram_mb = max(round(p99_ram * 1.25, 0), 64.0)
+        recommended_cpus = round(max(p99_cpu * 1.25, 0.10), 2)
 
         # Current vs Recommended Monthly Costs
         current_ram_cost = (effective_alloc_ram / 1024.0) * RAM_COST_PER_GB_MONTH

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -367,16 +368,19 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
         return
 
     # Allow DIAGNOSIS (Stage 3) to be observed with XAI explanation & code diff
-    await asyncio.sleep(1.8)
+    await asyncio.sleep(8.0)
 
     # Pipeline: transition to FIX_NEEDED (Stage 4)
     _update_incident_state(alert_id, "FIX_NEEDED", auto_executed=True, needs_human_intervention=False)
 
-    # Allow FIX_NEEDED (Stage 4) to be observed before applying patch
-    await asyncio.sleep(1.8)
+    # Allow FIX_NEEDED (Stage 4) to be observed before Canary / deploy
+    await asyncio.sleep(8.0)
 
     # Pipeline: transition to FIXING (Stage 5)
     _update_incident_state(alert_id, "FIXING", auto_executed=True, needs_human_intervention=False)
+
+    # Allow FIXING (Stage 5: Canary Sandbox) to be observed visibly before Stage 6 deploy
+    await asyncio.sleep(7.0)
 
     raw_alert = active_alerts.get(alert_id, {})
     alert_type = _resolve_alert_type(alert_id, diagnosis)
@@ -387,10 +391,24 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
     )
 
     action_engine_url = settings.MODULE_3_ACTION_ENGINE_URL
+    upstream_canary = diagnosis.get("canary_report")
+    canary_already_passed = bool(
+        diagnosis.get("validation_passed")
+        and isinstance(upstream_canary, dict)
+        and upstream_canary.get("verified")
+        and upstream_canary.get("syntax_valid")
+    )
+    patch_sha256 = (
+        hashlib.sha256(proposed_code_fix.encode("utf-8")).hexdigest()
+        if canary_already_passed
+        else ""
+    )
     execute_payload = {
         "file_path": file_path,
         "proposed_code_fix": proposed_code_fix,
         "alert_type": alert_type,
+        "canary_already_passed": canary_already_passed,
+        "verified_patch_sha256": patch_sha256,
     }
 
     t_start = time.monotonic()
@@ -445,6 +463,11 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
             logger.error(f"[AUTO-EXEC] Failed to write verified patch to {file_path}: {file_e}", exc_info=True)
 
     if applied_successfully:
+        if isinstance(upstream_canary, dict) and (
+            not isinstance(resp_data.get("canary_sandbox"), dict)
+            or resp_data.get("canary_sandbox", {}).get("deduplicated")
+        ):
+            resp_data["canary_sandbox"] = upstream_canary
         resp_data.update(diff_meta)
         audit_record = {
             "execution_id": exec_id,
@@ -501,14 +524,14 @@ async def _auto_execute_remediation(diagnosis: dict) -> None:
             daemon=True,
         ).start()
 
-        # Retain resolved alert briefly in active queue so Stage 6 (Live Healed) turns green
-        # on the dashboard, then archive out of active feed after 12 seconds.
+        # Retain resolved alert in active queue for 30s so users switching tabs from ShopStream
+        # clearly see Stage 6 (Live Healed) and all 6 stages turn green before auto-archiving.
         existing_res_task = _RESOLVED_ARCHIVE_TASKS.get(alert_id)
         if not existing_res_task or existing_res_task.done():
             _RESOLVED_ARCHIVE_TASKS[alert_id] = asyncio.create_task(
-                _archive_resolved_after_delay(alert_id, 12.0)
+                _archive_resolved_after_delay(alert_id, 30.0)
             )
-        logger.info(f"[AUTO-EXEC] Retaining self-healed alert '{alert_id}' in state DONE for 12s SRE review.")
+        logger.info(f"[AUTO-EXEC] Retaining self-healed alert '{alert_id}' in state DONE for 30s SRE visibility.")
     else:
         # Patch application failed
         _update_incident_state(
@@ -528,7 +551,7 @@ _HUMAN_ARCHIVE_TASKS: dict[str, Any] = {}
 _RESOLVED_ARCHIVE_TASKS: dict[str, Any] = {}
 
 
-async def _archive_resolved_after_delay(alert_id: str, delay_sec: float = 12.0) -> None:
+async def _archive_resolved_after_delay(alert_id: str, delay_sec: float = 30.0) -> None:
     """Keeps Stage 6 (DONE / Live Healed) visible for `delay_sec` seconds, then archives it."""
     import asyncio
     try:
@@ -654,7 +677,7 @@ async def handle_diagnostic_result(result: dict) -> dict:
 
     # Idempotency guard: avoid duplicate processing when both HTTP response & async callback arrive
     existing_stage = INCIDENT_STATE.get(alert_id, {}).get("current_stage")
-    if existing_stage in {"FIX_NEEDED", "FIXING", "DONE", "HUMAN_INTERVENTION_REQUIRED"}:
+    if existing_stage in {"DIAGNOSIS", "FIX_NEEDED", "FIXING", "DONE", "HUMAN_INTERVENTION_REQUIRED"}:
         return {
             "status": "ALREADY_PROCESSED",
             "diagnosis_id": diagnosis_id,
@@ -747,6 +770,7 @@ async def handle_diagnostic_result(result: dict) -> dict:
             f"[AUTO-EXEC GATE: FAILED] AST / Canary verification failed for alert '{alert_id}': "
             f"{validation_error}. HUMAN INTERVENTION REQUIRED."
         )
+        await asyncio.sleep(1.2)
         _update_incident_state(
             alert_id, "HUMAN_INTERVENTION_REQUIRED",
             needs_human_intervention=True,
@@ -840,6 +864,8 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
             detail=f"Diagnosis '{target_id}' not found. It may still be processing."
         )
 
+    resolved_diagnosis_id = matched_diagnosis.get("diagnosis_id") or diagnosis_id or target_id
+
     # --- 2. Validate patch fields & extract enriched alert context ---
     file_path = matched_diagnosis.get("target_file")
     proposed_code_fix = matched_diagnosis.get("proposed_code_fix")
@@ -848,7 +874,7 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=(
-                f"Diagnosis '{diagnosis_id}' is missing target_file or proposed_code_fix. "
+                f"Diagnosis '{resolved_diagnosis_id}' is missing target_file or proposed_code_fix. "
                 "Cannot execute patch."
             )
         )
@@ -866,17 +892,33 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
         or "Memory growth detected in ORDER_CACHE global list."
     )
 
-    # Pipeline: mark stages
+    # Pipeline: mark stages with human-visible sequential dwell
+    import asyncio
     _update_incident_state(alert_id, "FIX_NEEDED")
+    await asyncio.sleep(1.2)
     _update_incident_state(alert_id, "FIXING")
 
     # --- 3. Dispatch to Module 3 Action Engine ---
     action_engine_url = settings.MODULE_3_ACTION_ENGINE_URL  # http://localhost:8003/api/v1/execute
 
+    upstream_canary = matched_diagnosis.get("canary_report")
+    canary_already_passed = bool(
+        matched_diagnosis.get("validation_passed")
+        and isinstance(upstream_canary, dict)
+        and upstream_canary.get("verified")
+        and upstream_canary.get("syntax_valid")
+    )
+    patch_sha256 = (
+        hashlib.sha256(proposed_code_fix.encode("utf-8")).hexdigest()
+        if canary_already_passed
+        else ""
+    )
     execute_payload = {
         "file_path": file_path,
         "proposed_code_fix": proposed_code_fix,
         "alert_type": alert_type,
+        "canary_already_passed": canary_already_passed,
+        "verified_patch_sha256": patch_sha256,
     }
 
     t_start = time.monotonic()
@@ -896,7 +938,7 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
                     "execution_id": exec_id,
                     "alert_id": alert_id,
                     "alert_type": alert_type,
-                    "diagnosis_id": diagnosis_id,
+                    "diagnosis_id": resolved_diagnosis_id,
                     "target_file": file_path,
                     "status": "SUCCESS",
                     "action_taken": "PATCH_FILE",
@@ -918,7 +960,7 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
                 )
 
                 logger.info(
-                    f"Execution '{exec_id}' succeeded for diagnosis '{diagnosis_id}'. "
+                    f"Execution '{exec_id}' succeeded for diagnosis '{resolved_diagnosis_id}'. "
                     f"File patched: {file_path}"
                 )
 
@@ -952,7 +994,7 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
 
                 logger.error(
                     f"Module 3 returned HTTP {resp.status_code} for diagnosis "
-                    f"'{diagnosis_id}': {resp.text}"
+                    f"'{resolved_diagnosis_id}': {resp.text}"
                 )
 
                 # Record FAILED execution in SQLite
@@ -960,7 +1002,7 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
                     "execution_id": exec_id,
                     "alert_id": alert_id,
                     "alert_type": alert_type,
-                    "diagnosis_id": diagnosis_id,
+                    "diagnosis_id": resolved_diagnosis_id,
                     "target_file": file_path,
                     "status": "FAILED",
                     "action_taken": "PATCH_FILE",
@@ -985,7 +1027,7 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
             error_msg = str(e)
 
             logger.error(
-                f"Failed to communicate with Module 3 for diagnosis '{diagnosis_id}': {e}",
+                f"Failed to communicate with Module 3 for diagnosis '{resolved_diagnosis_id}': {e}",
                 exc_info=True,
             )
 
@@ -994,7 +1036,7 @@ async def approve_and_execute(request: Request, diagnosis_id: str | None = None)
                 "execution_id": exec_id,
                 "alert_id": alert_id,
                 "alert_type": alert_type,
-                "diagnosis_id": diagnosis_id,
+                "diagnosis_id": resolved_diagnosis_id,
                 "target_file": file_path,
                 "status": "FAILED",
                 "action_taken": "PATCH_FILE",
@@ -1135,20 +1177,84 @@ def recover_missing_env_keys():
 
 @router.get("/sandbox/history")
 def get_sandbox_history():
-    """Returns the recent ephemeral canary sandbox verification audit records."""
-    from common.shadow_canary import ShadowCanarySandbox
-    return {"history": ShadowCanarySandbox.get_history()}
+    """Returns recent ephemeral canary sandbox verification records across Module 3, Gateway cache, and audit.db."""
+    from common.shadow_canary import CANARY_EXECUTION_HISTORY
+
+    seen_ids: set[str] = set()
+    merged: list[dict[str, Any]] = []
+
+    def _push(entry: dict[str, Any] | None) -> None:
+        if not isinstance(entry, dict) or not entry.get("sandbox_id"):
+            return
+        sid = str(entry["sandbox_id"])
+        if sid in seen_ids:
+            return
+        seen_ids.add(sid)
+        merged.append(entry)
+
+    try:
+        action_base = settings.MODULE_3_ACTION_ENGINE_URL.rsplit("/api/v1/execute", 1)[0].rstrip("/")
+        resp = httpx.get(f"{action_base}/api/v1/sandbox/history", timeout=2.5)
+        if resp.status_code == 200:
+            for item in (resp.json().get("history") or []):
+                _push(item)
+    except Exception:
+        pass
+
+    for item in reversed(CANARY_EXECUTION_HISTORY):
+        _push(item)
+
+    for rec in _get_audit_history()[:25]:
+        raw_resp = rec.get("action_engine_response")
+        if not raw_resp:
+            continue
+        try:
+            parsed = json.loads(raw_resp) if isinstance(raw_resp, str) else raw_resp
+            if isinstance(parsed, dict):
+                _push(parsed.get("canary_sandbox"))
+        except Exception:
+            continue
+
+    return {"history": merged[:30]}
 
 
 @router.post("/sandbox/dry-run")
 def dry_run_canary_sandbox(payload: dict[str, Any]):
-    """Executes a pre-flight dry run in the canary sandbox without touching production."""
+    """Executes an isolated Canary dry-run for the requested fault without touching production."""
     from common.shadow_canary import ShadowCanarySandbox
-    target_file = payload.get("target_file", "target_app_3/main.py")
-    proposed_code = payload.get("proposed_code_fix", "")
-    alert_type = payload.get("alert_type", "MANUAL_CANARY_TEST")
+
+    repo_root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+    raw_target = str(payload.get("target_file") or "target_app_3/main.py")
+    abs_path = (
+        os.path.normpath(raw_target)
+        if os.path.isabs(raw_target)
+        else os.path.normpath(os.path.join(repo_root, raw_target))
+    )
+    alert_type = str(payload.get("alert_type") or "MANUAL_CANARY_TEST")
+    proposed_code = str(payload.get("proposed_code_fix") or "")
+
+    if not proposed_code.strip() and os.path.exists(abs_path):
+        with open(abs_path, "r", encoding="utf-8") as f:
+            proposed_code = f.read()
+
+    try:
+        action_base = settings.MODULE_3_ACTION_ENGINE_URL.rsplit("/api/v1/execute", 1)[0].rstrip("/")
+        resp = httpx.post(
+            f"{action_base}/api/v1/sandbox/dry-run",
+            json={
+                "file_path": abs_path,
+                "proposed_code_fix": proposed_code,
+                "alert_type": alert_type,
+            },
+            timeout=25.0,
+        )
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+
     return ShadowCanarySandbox.verify_patch(
-        target_file=target_file,
+        target_file=abs_path,
         proposed_code_fix=proposed_code,
         alert_type=alert_type,
     )

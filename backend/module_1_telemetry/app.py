@@ -39,7 +39,7 @@ class PrometheusAlertmanagerPayload(BaseModel):
 async def dispatch_alert_downstream(payload: AlertPayload) -> None:
     """Asynchronously dispatches formatted AlertPayload to Module 2 and Module 4."""
     diagnostics_url = getattr(settings, "MODULE_2_DIAGNOSTICS_URL", "http://localhost:8002/diagnose")
-    control_portal_url = getattr(settings, "MODULE_4_CONTROL_PORTAL_URL", "http://localhost:8000/api/alerts")
+    control_portal_url = getattr(settings, "MODULE_4_CONTROL_PORTAL_URL", "http://localhost:8000/api/v1/alerts/")
 
     async with httpx.AsyncClient(timeout=5.0) as client:
         # Dispatch to Module 2 (AI Diagnostics Engine)

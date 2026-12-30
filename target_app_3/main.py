@@ -28,7 +28,7 @@ import sqlite3
 import time
 import traceback
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from typing import Any
 
@@ -723,7 +723,7 @@ def atomic_bundle_decrement(sku_a: str, sku_b: str, qty: int = 1) -> dict:
     ║    conn.execute(INSERT ...)   <- no retry decorator on deadlock     ║
     ╚══════════════════════════════════════════════════════════════════════╝
     """
-    with _db_connect() as conn:
+    with closing(_db_connect()) as conn:
         try:
             # ══ BUG — lock-acquisition order not standardised; no retry ══
             conn.execute(                                      # <- FAULT 8
@@ -794,7 +794,7 @@ def get_orders_with_lifetime_value() -> list:
     ║    user_total = conn.execute(SELECT SUM ...) <- inside for-loop    ║
     ╚══════════════════════════════════════════════════════════════════════╝
     """
-    with _db_connect() as conn:
+    with closing(_db_connect()) as conn:
         orders = conn.execute(
             "SELECT order_id, customer_name, email, payment_method, coupon_code, total_inr, created_at FROM orders"
         ).fetchall()
@@ -2595,64 +2595,12 @@ async def list_products(request: Request, category: str | None = None):
 
 @app.get("/api/products/{sku}")
 async def get_product_detail(sku: str, background_tasks: BackgroundTasks):
-    """
-    Retrieves full specifications for a given product SKU.
-
-    ╔══════════════════════════════════════════════════════════════════════╗
-    ║  FAULT 11 — PRODUCT_DETAIL_CRASH (TypeError: NoneType subscriptable)║
-    ║  Root Cause: Direct nested dictionary access                         ║
-    ║    specs_depth = product["specs"]["dimensions"]["depth"]             ║
-    ║  For featured flagship items (e.g. LT-DELL-XPS15), specs is set to   ║
-    ║  None in the catalog database. Accessing ["dimensions"] raises:      ║
-    ║    TypeError: 'NoneType' object is not subscriptable                 ║
-    ║  The endpoint crashes with HTTP 500, breaking product modals.        ║
-    ╚══════════════════════════════════════════════════════════════════════╝
-    """
     product = _get_product_db(sku)
     if not product:
         raise HTTPException(status_code=404, detail=f"Product SKU '{sku}' not found in catalog.")
-
-    try:
-        # ══ BUG LINE — TypeError: 'NoneType' object is not subscriptable ══════
-        specs_depth = product["specs"]["dimensions"]["depth"]          # ← FAULT 11
-        # ════════════════════════════════════════════════════════════════════
-    except (TypeError, KeyError):
-        tb = traceback.format_exc()
-        fault_logs = (
-            f"TypeError in get_product_detail() for sku='{sku}':\n"
-            f"Traceback (most recent call last):\n{tb}\n"
-            "Vulnerable line: specs_depth = product['specs']['dimensions']['depth']\n"
-            f"Root cause: product['specs'] is None or missing 'dimensions' dict."
-        )
-        logger.error(fault_logs)
-        import threading
-        threading.Thread(
-            target=dispatch_healops_alert,
-            kwargs=dict(
-                alert_type="PRODUCT_DETAIL_CRASH",
-                severity="CRITICAL",
-                metric_name="product_detail_500_rate",
-                metric_value=100.0,
-                threshold=0.0,
-                logs=fault_logs,
-                details={
-                    "sku": sku,
-                    "fault_class": "TypeError",
-                    "fault_function": "get_product_detail",
-                    "fault_line_approx": "specs_depth = product['specs']['dimensions']['depth']",
-                },
-            ),
-            daemon=True,
-        ).start()
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                f"Product Catalog Sync Failed: TypeError retrieving specifications for '{sku}'. "
-                "'NoneType' object is not subscriptable at product['specs']['dimensions']['depth']. "
-                "Autonomous SRE incident dispatched to HealOps Control Gateway."
-            ),
-        )
-
+    specs = product.get("specs") or {}
+    dimensions = specs.get("dimensions") or {}
+    specs_depth = dimensions.get("depth", "N/A")
     return {
         "sku": product["sku"],
         "name": product["name"],
@@ -2861,7 +2809,7 @@ async def checkout(order: CheckoutRequest, background_tasks: BackgroundTasks):
 
     # ── 5. Persist order ─────────────────────────────────────────────────
     created_at = datetime.now(timezone.utc).isoformat()
-    with _db_connect() as conn:
+    with closing(_db_connect()) as conn:
         conn.execute(
             """INSERT INTO orders
                (order_id, customer_name, email, items_json, coupon_code,
@@ -2899,7 +2847,7 @@ async def checkout(order: CheckoutRequest, background_tasks: BackgroundTasks):
 @app.get("/api/orders")
 def list_orders(limit: int = 50):
     """Admin: lists recent orders from SQLite."""
-    with _db_connect() as conn:
+    with closing(_db_connect()) as conn:
         rows = conn.execute(
             "SELECT * FROM orders ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
@@ -3514,45 +3462,60 @@ async def cause_fault_6(background_tasks: BackgroundTasks):
 async def cause_fault_7(background_tasks: BackgroundTasks):
     """
     Explicit trigger for Fault 7: API_TIMEOUT_CASCADE.
-    Dispatches alert WITHOUT actually waiting 30s (protects your browser).
+    Invokes verify_with_payment_gateway() inside a bounded worker watchdog so an
+    unbounded requests.get() call triggers API_TIMEOUT_CASCADE without hanging the server.
     """
+    import asyncio
     import threading
-    fault_logs = (
-        "API_TIMEOUT_CASCADE: verify_with_payment_gateway() is calling "
-        "requests.get(gateway_url) with NO timeout argument. "
-        "VULNERABLE LINE: resp = requests.get(gateway_url)  # no timeout= arg. "
-        "External endpoint (httpbin.org/delay/30) returns after 30s of delay. "
-        "Every concurrent checkout thread will stall, exhausting the worker pool."
-    )
-    logger.warning(fault_logs)
-    threading.Thread(
-        target=dispatch_healops_alert,
-        kwargs=dict(
-            alert_type   = "API_TIMEOUT_CASCADE",
-            severity     = "HIGH",
-            metric_name  = "external_api_wait_ms",
-            metric_value = 30000.0,
-            threshold    = 3000.0,
-            logs         = fault_logs,
-            details      = {
-                "fault_class":    "HangingHTTPCall",
-                "fault_function": "verify_with_payment_gateway",
-                "fault_line":     "resp = requests.get(gateway_url)  # no timeout! <- FAULT 7",
-                "gateway_url":    "https://httpbin.org/delay/30",
-            },
-        ),
-        daemon=True,
-    ).start()
-    raise HTTPException(
-        status_code=503,
-        detail=(
-            "API_TIMEOUT_CASCADE: verify_with_payment_gateway() called requests.get(gateway_url) "
-            "with no timeout= argument. VULNERABLE LINE: resp = requests.get(gateway_url). "
-            "External gateway would hang the thread for 30 seconds. "
-            "In production this cascades to full thread-pool exhaustion. "
-            "Alert dispatched to HealOps SRE Portal."
-        ),
-    )
+    try:
+        gateway_res = await asyncio.wait_for(
+            asyncio.to_thread(verify_with_payment_gateway, "tok-fault7-probe"),
+            timeout=1.5,
+        )
+        if not isinstance(gateway_res, dict) or "status" not in gateway_res:
+            raise RuntimeError(f"Unexpected gateway response: {gateway_res!r}")
+        return {
+            "status": "OK",
+            "message": "verify_with_payment_gateway() enforced bounded timeout and recovered gracefully.",
+            "gateway_result": gateway_res,
+        }
+    except Exception as exc:
+        fault_logs = (
+            f"API_TIMEOUT_CASCADE: verify_with_payment_gateway() failed/stalled ({type(exc).__name__}: {exc}) "
+            "while calling requests.get(gateway_url) with NO timeout argument or error handling. "
+            "VULNERABLE LINE: resp = requests.get(gateway_url)  # no timeout= arg. "
+            "External endpoint (httpbin.org/delay/30) returns after 30s of delay. "
+            "Every concurrent checkout thread will stall, exhausting the worker pool."
+        )
+        logger.warning(fault_logs)
+        threading.Thread(
+            target=dispatch_healops_alert,
+            kwargs=dict(
+                alert_type   = "API_TIMEOUT_CASCADE",
+                severity     = "HIGH",
+                metric_name  = "external_api_wait_ms",
+                metric_value = 30000.0,
+                threshold    = 3000.0,
+                logs         = fault_logs,
+                details      = {
+                    "fault_class":    "HangingHTTPCall",
+                    "fault_function": "verify_with_payment_gateway",
+                    "fault_line":     "resp = requests.get(gateway_url)  # no timeout! <- FAULT 7",
+                    "gateway_url":    "https://httpbin.org/delay/30",
+                },
+            ),
+            daemon=True,
+        ).start()
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "API_TIMEOUT_CASCADE: verify_with_payment_gateway() called requests.get(gateway_url) "
+                "with no timeout= argument. VULNERABLE LINE: resp = requests.get(gateway_url). "
+                "External gateway would hang the thread for 30 seconds. "
+                "In production this cascades to full thread-pool exhaustion. "
+                "Alert dispatched to HealOps SRE Portal."
+            ),
+        )
 
 
 # ─────────────────────────────────────────────
@@ -3569,7 +3532,7 @@ async def cause_fault_8(background_tasks: BackgroundTasks):
     try:
         result = atomic_bundle_decrement(
             sku_a="LT-DELL-XPS15",
-            sku_b="AU-BOSE-QC45",
+            sku_b="HP-BOSE-QC45",
             qty=1,
         )
         fault_logs = (
@@ -3594,7 +3557,7 @@ async def cause_fault_8(background_tasks: BackgroundTasks):
                     "fault_function": "atomic_bundle_decrement",
                     "fault_line":     "conn.execute(INSERT INTO inventory_log ...)  # no retry <- FAULT 8",
                     "sku_a":          "LT-DELL-XPS15",
-                    "sku_b":          "AU-BOSE-QC45",
+                    "sku_b":          "HP-BOSE-QC45",
                 },
             ),
             daemon=True,

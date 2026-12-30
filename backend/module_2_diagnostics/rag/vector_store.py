@@ -1,8 +1,13 @@
 import hashlib
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any
+
+# Prevent offline HuggingFace Hub network timeouts before SentenceTransformer loads
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 from langchain_chroma import Chroma
 from langchain_community.document_loaders import TextLoader
@@ -20,11 +25,21 @@ class VectorStoreManager:
         self.db_dir = db_dir or os.path.join(
             os.path.dirname(__file__), "..", "data", "chroma_db"
         )
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         self.embedding_fn = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2"
-            )
+            model_name="sentence-transformers/all-MiniLM-L6-v2",
+            model_kwargs={"local_files_only": True},
+        )
         self.collection_name = "sre_knowledge_base"
         self._vector_store: Chroma | None = None
+
+    @staticmethod
+    def build_query_signature(alert_type: str, logs: str) -> str:
+        """Builds a concise, normalized incident signature so query and doc embeddings stay symmetric."""
+        clean_logs = re.sub(r"\s+", " ", (logs or "").strip())
+        # Keep key exception/function tokens concise (~220 chars) so fixed code length never skews distance
+        return f"INCIDENT: {alert_type}\nLOGS: {clean_logs[:220]}"
 
     def get_vector_store(self) -> Chroma:
         """Retrieves or initializes persistent ChromaDB instance."""
@@ -92,15 +107,17 @@ class VectorStoreManager:
 
         Returns True if a new entry was added, False if deduplicated or failed.
         """
-        # Build document text in the required format
-        doc_text = (
+        # Embed only concise incident signature to prevent code-length distance skew (< 0.30 matching),
+        # while storing VERIFIED FIX in metadata for fast-path retrieval.
+        signature_doc = self.build_query_signature(alert_type, logs)
+        full_doc_text = (
             f"INCIDENT: {alert_type}\n\n"
             f"LOGS:\n{logs}\n\n"
             f"VERIFIED FIX:\n{proposed_code_fix}"
         )
 
         # Deterministic deduplication hash
-        content_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()
+        content_hash = hashlib.sha256(full_doc_text.encode("utf-8")).hexdigest()
 
         timestamp_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -124,12 +141,13 @@ class VectorStoreManager:
                 pass
 
             doc = Document(
-                page_content=doc_text,
+                page_content=signature_doc,
                 metadata={
                     "alert_type": alert_type,
                     "execution_id": execution_id,
                     "timestamp": timestamp_str,
                     "content_hash": content_hash,
+                    "verified_fix": proposed_code_fix,
                     "source": "healops_verified_remediation",
                 },
             )
@@ -163,9 +181,13 @@ class VectorStoreManager:
             )
             retrieved_docs = []
             for doc, score in results:
+                content = doc.page_content
+                verified_fix = (doc.metadata or {}).get("verified_fix")
+                if verified_fix and "VERIFIED FIX:" not in content:
+                    content = f"{content}\n\nVERIFIED FIX:\n{verified_fix}"
                 retrieved_docs.append(
                     {
-                        "content": doc.page_content,
+                        "content": content,
                         "metadata": doc.metadata,
                         "relevance_score": float(score),
                     }

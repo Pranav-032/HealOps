@@ -25,7 +25,7 @@ $args2 = @(
     "-NoExit",
     "-ExecutionPolicy", "Bypass",
     "-Command",
-    "`$Host.UI.RawUI.WindowTitle = '[2] AI Diagnostics (:8002)'; cd '$workspace'; Write-Host '=== Module 2 AI Diagnostics (:8002) ===' -ForegroundColor Magenta; & '$pythonExe' -m uvicorn backend.module_2_diagnostics.service:app --port 8002 --reload --reload-dir backend/module_2_diagnostics"
+    "`$Host.UI.RawUI.WindowTitle = '[2] AI Diagnostics (:8002)'; `$env:HF_HUB_OFFLINE = '1'; `$env:TRANSFORMERS_OFFLINE = '1'; cd '$workspace'; Write-Host '=== Module 2 AI Diagnostics (:8002) ===' -ForegroundColor Magenta; & '$pythonExe' -m uvicorn backend.module_2_diagnostics.service:app --port 8002 --reload --reload-dir backend/module_2_diagnostics"
 )
 Start-Process -FilePath "powershell.exe" -ArgumentList $args2
 

@@ -82,8 +82,6 @@ def _update_incident_state(alert_id: str, stage: str, **extra) -> None:
     state["current_stage"] = stage
     if stage in PIPELINE_STAGES:
         state["stage_index"] = PIPELINE_STAGES.index(stage)
-    elif stage == "HUMAN_INTERVENTION_REQUIRED":
-        state["stage_index"] = 3
     state["timestamps"][stage] = now
 
     # Merge any extra keyword data (diagnosis_time_ms, fix_time_ms, etc.)
@@ -124,13 +122,13 @@ async def _dispatch_to_diagnostics(alert_dict: dict[str, Any]) -> None:
     import uuid
     alert_id = alert_dict.get("alert_id")
 
-    # Allow ALERT_TRIGGERED to be observed on dashboard
-    await asyncio.sleep(1.5)
+    # Stage 1 (ALERT_TRIGGERED) dwell before advancing to Triaged
+    await asyncio.sleep(6.0)
     if alert_id:
         _update_incident_state(alert_id, "ALERT_SHOWN")
 
-    # Allow ALERT_SHOWN (Triaged) to be observed before triggering diagnosis
-    await asyncio.sleep(1.5)
+    # Stage 2 (ALERT_SHOWN / Triaged) dwell before dispatching to Module 2 Diagnostics
+    await asyncio.sleep(6.0)
 
     diagnostics_url = getattr(
         settings,
@@ -301,14 +299,25 @@ async def get_alerts():
     the active 6-stage cards after refresh.
     """
     result = []
+    now_dt = datetime.now(timezone.utc)
     for alert_id, alert_dict in list(active_alerts.items()):
         pipeline = INCIDENT_STATE.get(alert_id)
         stage = pipeline.get("current_stage") if pipeline else alert_dict.get("current_stage")
         status_val = alert_dict.get("status") or (pipeline.get("status") if pipeline else None)
-        # Retain active + recently resolved (DONE) alerts briefly for 6-stage UI visibility;
-        # hide only after auto-archive or manual dismissal.
+        # Retain DONE/RESOLVED alerts for at least 30s after completion so users switching tabs
+        # clearly see all 6 stages turn green before auto-archive hides the card.
         if status_val in {"RESOLVED_ARCHIVED", "HUMAN_INTERVENTION_ARCHIVED", "FAILED_LOGGED"}:
-            continue
+            done_ts_str = (pipeline or {}).get("timestamps", {}).get("DONE")
+            keep_visible = False
+            if status_val == "RESOLVED_ARCHIVED" and done_ts_str:
+                try:
+                    done_dt = datetime.fromisoformat(done_ts_str)
+                    if (now_dt - done_dt).total_seconds() < 30.0:
+                        keep_visible = True
+                except Exception:
+                    pass
+            if not keep_visible:
+                continue
         diagnosis = DIAGNOSTIC_REPORTS.get(alert_id)
         result.append({
             "alert": alert_dict,

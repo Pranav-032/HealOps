@@ -191,12 +191,29 @@ try:
             probe_detail = "Replayed POST /cause-fault-10 (get_orders_with_lifetime_value): HTTP 200."
 
         elif "TIMEOUT" in alert_type:
-            with open(os.path.join(sandbox_app_dir, module_file), "r", encoding="utf-8") as mf:
-                msrc = mf.read()
-            fn_src = msrc[msrc.find("def verify_with_payment_gateway"):msrc.find("def verify_with_payment_gateway") + 1200]
-            if "timeout" not in fn_src:
-                raise AssertionError("verify_with_payment_gateway still lacks timeout parameter.")
-            probe_detail = "Verified verify_with_payment_gateway enforces bounded timeout + baseline HTTP 200."
+            seen_timeouts = []
+            orig_requests_get = target_mod.requests.get
+
+            def _canary_timeout_probe_get(url, *args, **kwargs):
+                t_val = kwargs.get("timeout")
+                seen_timeouts.append(t_val)
+                if t_val is None or (isinstance(t_val, (int, float)) and t_val <= 0):
+                    raise RuntimeError("verify_with_payment_gateway() called requests.get() without a positive timeout= argument.")
+                raise target_mod.requests.exceptions.ReadTimeout("Simulated 30s upstream gateway stall in Canary Sandbox")
+
+            target_mod.requests.get = _canary_timeout_probe_get
+            try:
+                gw_res = target_mod.verify_with_payment_gateway("canary-timeout-tok")
+                if not seen_timeouts or any(t is None or (isinstance(t, (int, float)) and t <= 0) for t in seen_timeouts):
+                    raise AssertionError(f"verify_with_payment_gateway did not enforce timeout= on requests.get(): {seen_timeouts}")
+                if not isinstance(gw_res, dict):
+                    raise AssertionError(f"verify_with_payment_gateway returned non-dict response: {gw_res!r}")
+                r_to = client.post("/cause-fault-7")
+                if r_to.status_code != 200:
+                    raise AssertionError(f"/cause-fault-7 returned HTTP {r_to.status_code}: {_resp_detail(r_to)}")
+                probe_detail = f"Replayed verify_with_payment_gateway() & POST /cause-fault-7 under simulated ReadTimeout (timeout={seen_timeouts[0]}): HTTP 200."
+            finally:
+                target_mod.requests.get = orig_requests_get
 
         else:
             # Generic checkout smoke probe

@@ -1,0 +1,340 @@
+@import url('https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Fira+Sans:wght@400;500;600;700&display=swap');
+@import "tailwindcss";
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   HealOps SRE Command Center v2 (Editorial Minimal — Design 4: Cream & Burnt Orange)
+   Calm, high-contrast surfaces. Zero neon glows, blurs, or decorative gradients.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+:root {
+  --bg: #FDF9F0;
+  --surface: #F3E8D2;
+  --surface-raised: #FAF3E3;
+  --border: #DFCEAE;
+  --border-strong: #CBB48C;
+  --text: #2D2118;
+  --muted: #735E4C;
+  --accent: #C8641E;
+  --ok: #556B2F;
+  --warn: #B45309;
+  --err: #B91C1C;
+
+  --font-sans: 'Fira Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'Fira Code', 'JetBrains Mono', monospace;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--bg);
+  color: var(--text);
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Monospace with tabular numerals */
+.tabular-nums, .font-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1, 'zero' 1;
+}
+
+/* Clean warm scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: var(--bg);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+/* SRE Surface Containers — Flat 1px structural hierarchy */
+.sre-panel {
+  background-color: var(--surface) !important;
+  border: 1px solid var(--border);
+  border-radius: 0.625rem;
+  color: var(--text);
+  transition: border-color 0.15s ease;
+}
+
+.sre-card {
+  background-color: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  color: var(--text);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.sre-card:hover {
+  border-color: var(--accent);
+  background-color: var(--bg);
+}
+
+/* Telemetry KPI Card */
+.sre-kpi {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.625rem;
+  padding: 1.25rem;
+  position: relative;
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+.sre-kpi:hover {
+  border-color: var(--border-strong);
+}
+.sre-kpi-critical {
+  border-color: var(--err);
+  background-color: color-mix(in srgb, var(--err) 7%, var(--surface));
+}
+
+/* Navigation Tabs */
+.sre-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.85rem;
+  border-radius: 0.45rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  white-space: nowrap;
+}
+.sre-tab:hover {
+  color: var(--text);
+  background-color: color-mix(in srgb, var(--border) 45%, transparent);
+}
+.sre-tab.active {
+  color: #FFFFFF !important;
+  background-color: var(--accent) !important;
+  border-color: var(--accent) !important;
+}
+.sre-tab.active :is(span, svg) {
+  color: #FFFFFF !important;
+}
+
+/* Editorial Flat Buttons */
+.sre-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.5rem 1rem;
+  border-radius: 0.45rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: #FFFFFF !important;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+.sre-btn-primary:hover {
+  background: color-mix(in srgb, var(--accent) 86%, #000000);
+}
+.sre-btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sre-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.875rem;
+  border-radius: 0.45rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--text);
+  background-color: var(--bg);
+  border: 1px solid var(--border-strong);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.sre-btn-secondary:hover {
+  color: var(--text);
+  background-color: var(--surface);
+  border-color: var(--accent);
+}
+
+/* Semantic Status Badges */
+.badge-p1 {
+  background: color-mix(in srgb, var(--err) 11%, var(--bg));
+  color: var(--err);
+  border: 1px solid color-mix(in srgb, var(--err) 35%, var(--border));
+}
+.badge-p2 {
+  background: color-mix(in srgb, var(--warn) 11%, var(--bg));
+  color: var(--warn);
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border));
+}
+.badge-p3 {
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg));
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+.badge-success {
+  background: color-mix(in srgb, var(--ok) 12%, var(--bg));
+  color: var(--ok);
+  border: 1px solid color-mix(in srgb, var(--ok) 35%, var(--border));
+}
+
+/* Diff Highlights */
+.diff-line-insert {
+  background-color: color-mix(in srgb, var(--ok) 12%, var(--bg));
+  color: var(--ok);
+  border-left: 2px solid var(--ok);
+}
+.diff-line-delete {
+  background-color: color-mix(in srgb, var(--err) 10%, var(--bg));
+  color: var(--err);
+  border-left: 2px solid var(--err);
+}
+.diff-line-ctx {
+  color: var(--muted);
+  border-left: 2px solid transparent;
+}
+
+/* Neutralize leftover neon/glow utilities */
+.glow-indigo,
+.glow-emerald,
+.glow-rose,
+.glow-amber {
+  box-shadow: none !important;
+}
+
+.pulse-connector {
+  stroke-dasharray: 5 5;
+}
+
+/* Design 4 Color Mapping for Tailwind utility classes across SRE2 views */
+:is(
+  .bg-\[\#080B11\], .bg-\[\#05070B\],
+  .bg-slate-950, .bg-slate-950\/80,
+  .bg-zinc-950\/80, .bg-zinc-950\/90,
+  .bg-black\/30, .bg-black\/40,
+  .bg-white\/5, .bg-white\/10,
+  .bg-white\/\[0\.02\], .bg-white\/\[0\.03\], .bg-white\/\[0\.04\], .bg-white\/\[0\.05\]
+) {
+  background-color: var(--bg) !important;
+}
+
+:is(
+  .bg-\[\#0D111A\], .bg-\[\#0D111A\]\/90,
+  .bg-\[\#0b0f19\], .bg-\[\#14181F\], .bg-\[\#1A1D21\],
+  .bg-slate-900, .bg-slate-900\/60, .bg-slate-900\/80, .bg-slate-900\/90,
+  .bg-slate-800, .bg-slate-800\/80, .bg-slate-700,
+  .bg-zinc-900, .bg-zinc-900\/60, .bg-zinc-900\/90,
+  .bg-zinc-800, .bg-zinc-700,
+  .bg-white
+) {
+  background-color: var(--surface) !important;
+}
+
+:is(
+  .border-white\/\[0\.04\], .border-white\/\[0\.06\], .border-white\/\[0\.08\], .border-\[\#0D111A\],
+  .border-slate-700, .border-slate-700\/80, .border-slate-800, .border-slate-800\/80,
+  .border-zinc-700, .border-zinc-700\/60, .border-zinc-800, .border-zinc-800\/80,
+  .border-white, .border-white\/10,
+  .divide-zinc-800 > :not(:last-child)
+) {
+  border-color: var(--border) !important;
+}
+
+:is(.text-\[\#E2E8F0\], .text-white, .text-slate-200, .text-slate-300, .text-zinc-100, .text-zinc-200, .text-zinc-300) {
+  color: var(--text) !important;
+}
+
+:is(.text-slate-400, .text-slate-500, .text-zinc-400, .text-zinc-500, .text-zinc-600) {
+  color: var(--muted) !important;
+}
+
+/* Accent tokens (indigo / cyan / purple -> Burnt Orange #C8641E) */
+:is(.text-indigo-200, .text-indigo-300, .text-indigo-400, .text-cyan-200, .text-cyan-300, .text-cyan-400, .text-purple-200, .text-purple-300, .text-purple-400) {
+  color: var(--accent) !important;
+}
+:is(.bg-indigo-500\/10, .bg-indigo-500\/15, .bg-indigo-500\/20, .bg-indigo-500\/30, .bg-indigo-600\/20, .bg-cyan-500\/10, .bg-cyan-500\/15, .bg-purple-500\/15) {
+  background-color: color-mix(in srgb, var(--accent) 12%, var(--surface)) !important;
+}
+:is(.bg-indigo-600, .bg-cyan-400, .bg-cyan-500, .bg-cyan-600) {
+  background-color: var(--accent) !important;
+  color: #FFFFFF !important;
+}
+:is(.border-indigo-500\/20, .border-indigo-500\/25, .border-indigo-500\/30, .border-indigo-500\/40, .border-indigo-500\/50, .border-indigo-500\/60, .border-cyan-500\/25, .border-cyan-500\/30, .border-cyan-500\/40, .border-purple-500\/30) {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border)) !important;
+}
+
+/* Positive / OK tokens (emerald -> Olive #556B2F) */
+:is(.text-emerald-200, .text-emerald-300, .text-emerald-400, .text-emerald-400\/80, .text-emerald-500\/80) {
+  color: var(--ok) !important;
+}
+:is(.bg-emerald-500\/10, .bg-emerald-500\/15, .bg-emerald-500\/20, .bg-emerald-950\/20, .bg-emerald-950\/30) {
+  background-color: color-mix(in srgb, var(--ok) 12%, var(--bg)) !important;
+}
+:is(.bg-emerald-400, .bg-emerald-500, .bg-emerald-500\/80, .bg-emerald-600) {
+  background-color: var(--ok) !important;
+  color: #FFFFFF !important;
+}
+:is(.border-emerald-500\/20, .border-emerald-500\/25, .border-emerald-500\/30, .border-emerald-500\/40, .border-emerald-500\/50) {
+  border-color: color-mix(in srgb, var(--ok) 42%, var(--border)) !important;
+}
+
+/* Warning & Error tokens */
+:is(.text-amber-200, .text-amber-300, .text-amber-400) {
+  color: var(--warn) !important;
+}
+.bg-amber-500\/15 {
+  background-color: color-mix(in srgb, var(--warn) 13%, var(--bg)) !important;
+}
+:is(.bg-amber-400, .bg-amber-500\/80) {
+  background-color: var(--warn) !important;
+}
+:is(.border-amber-500\/30, .border-amber-500\/40) {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--border)) !important;
+}
+
+:is(.text-rose-200, .text-rose-300, .text-rose-400, .text-rose-400\/90) {
+  color: var(--err) !important;
+}
+:is(.bg-rose-500\/10, .bg-rose-500\/15, .bg-rose-500\/20, .bg-rose-950\/20, .bg-rose-950\/30) {
+  background-color: color-mix(in srgb, var(--err) 11%, var(--bg)) !important;
+}
+:is(.bg-rose-500, .bg-rose-500\/80) {
+  background-color: var(--err) !important;
+  color: #FFFFFF !important;
+}
+:is(.border-rose-500\/30, .border-rose-500\/40, .border-rose-500\/50) {
+  border-color: color-mix(in srgb, var(--err) 42%, var(--border)) !important;
+}
+
+:is(.bg-indigo-600, .bg-cyan-600, .bg-emerald-600, .bg-rose-500) :is(.text-white, span, svg),
+:is(.bg-indigo-600, .bg-cyan-600, .bg-emerald-600, .bg-rose-500).text-white {
+  color: #FFFFFF !important;
+}
+
+:is(.from-indigo-500, .from-indigo-600, .from-indigo-900\/60, .from-slate-900\/90) {
+  --tw-gradient-from: var(--surface) !important;
+}
+:is(.via-indigo-500, .via-indigo-950) {
+  --tw-gradient-via: var(--surface) !important;
+}
+:is(.to-cyan-400, .to-cyan-500, .to-emerald-500, .to-slate-900, .to-slate-950\/90) {
+  --tw-gradient-to: var(--bg) !important;
+}

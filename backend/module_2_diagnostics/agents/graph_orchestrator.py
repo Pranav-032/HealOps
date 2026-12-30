@@ -71,7 +71,9 @@ class GraphOrchestrator:
     # ------------------------------------------------------------------
     def retrieve_context_node(self, state: DiagnosticState) -> dict[str, Any]:
         """Retrieve relevant SRE SOPs and historical resolution patterns from ChromaDB."""
-        query_text = f"{state['alert_name']} {state['raw_logs'][:200]}"
+        query_text = VectorStoreManager.build_query_signature(
+            state["alert_name"], state["raw_logs"]
+        )
         rag_context = self.vector_store_manager.query_similar_incidents(
             query_text=query_text, top_k=2
         )

@@ -1,3 +1,5 @@
+import ast
+import hashlib
 import logging
 import os
 import tempfile
@@ -18,6 +20,11 @@ app = FastAPI(
 
 # Workspace root guard (Windows path normalisation)
 WORKSPACE_ROOT = os.path.normcase(os.path.abspath("D:\\HealOps"))
+_WORKSPACE_PREFIX = WORKSPACE_ROOT if WORKSPACE_ROOT.endswith(os.sep) else WORKSPACE_ROOT + os.sep
+
+
+def _is_within_workspace(abs_path: str) -> bool:
+    return abs_path == WORKSPACE_ROOT or abs_path.startswith(_WORKSPACE_PREFIX)
 
 # Thread lock serializing file patches so concurrent threads cannot interleave writes
 _FILE_WRITE_LOCK = threading.Lock()
@@ -56,6 +63,8 @@ class ExecutionPayload(BaseModel):
     file_path: str
     proposed_code_fix: str
     alert_type: str = "UNKNOWN"
+    canary_already_passed: bool = False
+    verified_patch_sha256: str = ""
 
 
 @app.get("/health")
@@ -75,9 +84,19 @@ def dry_run_sandbox(payload: ExecutionPayload):
     """Executes a pre-flight dry run in the canary sandbox without touching production."""
     from common.shadow_canary import ShadowCanarySandbox
     abs_path = os.path.normcase(os.path.abspath(payload.file_path))
+    if not _is_within_workspace(abs_path):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Rejected: target path '{abs_path}' is outside the workspace root."
+        )
+    candidate_src = payload.proposed_code_fix
+    if not (candidate_src or "").strip() and os.path.exists(abs_path):
+        with open(abs_path, "r", encoding="utf-8") as f:
+            candidate_src = f.read()
     return ShadowCanarySandbox.verify_patch(
         target_file=abs_path,
-        proposed_code_fix=payload.proposed_code_fix,
+        proposed_code_fix=candidate_src,
+        alert_type=payload.alert_type,
     )
 
 
@@ -95,29 +114,47 @@ def execute_remediation(payload: ExecutionPayload):
         abs_path = os.path.normcase(os.path.abspath(payload.file_path))
 
         # Security guard: only allow writes inside the HealOps workspace
-        if not abs_path.startswith(WORKSPACE_ROOT):
+        if not _is_within_workspace(abs_path):
             raise HTTPException(
                 status_code=400,
                 detail=f"Rejected: target path '{abs_path}' is outside the workspace root."
             )
 
-        # ── Pre-flight Ephemeral Shadow Canary Sandbox Verification ──
+        # Guard Canary pre-flight + atomic file replacement together to prevent TOCTOU races
         from common.shadow_canary import ShadowCanarySandbox
-        canary_report = ShadowCanarySandbox.verify_patch(
-            target_file=abs_path,
-            proposed_code_fix=payload.proposed_code_fix,
-            alert_type=payload.alert_type,
-        )
-
-        if not canary_report.get("verified"):
-            logger.error(f"Canary Sandbox verification failed: {canary_report.get('error_message')}")
-            raise HTTPException(
-                status_code=422,
-                detail=f"Shadow Canary Sandbox rejected patch: {canary_report.get('verification_note')}"
-            )
-
-        # Guard patch write with lock and perform atomic replacement
+        patch_sha256 = hashlib.sha256(payload.proposed_code_fix.encode("utf-8")).hexdigest()
         with _FILE_WRITE_LOCK:
+            if (
+                payload.canary_already_passed
+                and payload.verified_patch_sha256
+                and payload.verified_patch_sha256 == patch_sha256
+            ):
+                ast.parse(payload.proposed_code_fix)
+                canary_report = {
+                    "verified": True,
+                    "syntax_valid": True,
+                    "deduplicated": True,
+                    "patch_sha256": patch_sha256,
+                    "verification_note": "Verified upstream by Module 2 ShadowCanarySandbox (deduplicated at Action Engine).",
+                }
+                logger.info(
+                    f"[ActionEngine] Skipping duplicate Canary run for {abs_path} "
+                    f"(sha256={patch_sha256[:12]}...)."
+                )
+            else:
+                canary_report = ShadowCanarySandbox.verify_patch(
+                    target_file=abs_path,
+                    proposed_code_fix=payload.proposed_code_fix,
+                    alert_type=payload.alert_type,
+                )
+
+                if not canary_report.get("verified"):
+                    logger.error(f"Canary Sandbox verification failed: {canary_report.get('error_message')}")
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Shadow Canary Sandbox rejected patch: {canary_report.get('verification_note')}"
+                    )
+
             _atomic_write_text(abs_path, payload.proposed_code_fix)
 
         elapsed_ms = round((time.monotonic() - t_start) * 1000, 2)

@@ -470,18 +470,28 @@ export default function App() {
     setRunningCanary(true);
     setCanaryProbeResult(null);
 
-    const latestFix = history.find(h => h.proposed_code_fix && h.proposed_code_fix.length > 200)?.proposed_code_fix || '';
+    const normType = String(alertType || '').toUpperCase();
+    const matchedFix = history.find(
+      h =>
+        String(h.alert_type || '').toUpperCase().includes(normType) &&
+        h.proposed_code_fix &&
+        h.proposed_code_fix.length > 200
+    )?.proposed_code_fix || '';
+
     try {
       const res = await fetch(`${GATEWAY_URL}/sandbox/dry-run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           target_file: 'target_app_3/main.py',
-          proposed_code_fix: latestFix,
+          proposed_code_fix: matchedFix,
           alert_type: alertType,
         }),
       });
       const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.detail || `HTTP ${res.status}`);
+      }
       setCanaryProbeResult(data);
       await fetchGatewayData();
     } catch (e) {
@@ -1796,49 +1806,103 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Active Verification Scorecard & 4 Probes */}
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-center p-6 rounded-2xl bg-[#05070B] border border-white/[0.08]">
-                {/* Circular Gauge */}
-                <div className="flex flex-col items-center justify-center p-4 text-center">
-                  <div className="relative w-36 h-36 flex items-center justify-center">
-                    <svg className="w-full h-full -rotate-90" viewBox="0 0 100 100">
-                      <circle cx="50" cy="50" r="40" stroke="rgba(255,255,255,0.08)" strokeWidth="8" fill="none" />
-                      <circle cx="50" cy="50" r="40" stroke="#10B981" strokeWidth="8" fill="none" strokeDasharray="251.2" strokeDashoffset="0" className="transition-all duration-1000 glow-emerald" />
-                    </svg>
-                    <div className="absolute flex flex-col items-center">
-                      <span className="text-2xl font-black font-mono text-white">100%</span>
-                      <span className="text-[10px] font-mono text-emerald-400 uppercase tracking-widest font-bold">VERIFIED</span>
-                    </div>
-                  </div>
-                  <span className="text-xs text-emerald-400 font-mono font-bold mt-2">Zero Regressions Permitted</span>
-                  <span className="text-[11px] text-slate-400 font-mono">
-                    Sandbox: <strong className="text-cyan-300">{canaryProbeResult?.sandbox_id || 'canary-a4f210'}</strong>
-                  </span>
-                </div>
+              {/* Active Verification Scorecard & Dynamic Probes */}
+              {(() => {
+                const probesList = canaryProbeResult?.probes || [];
+                const hasResult = Boolean(canaryProbeResult && canaryProbeResult.sandbox_id);
+                const passedCount = probesList.filter(p => String(p.status).toUpperCase() === 'PASSED').length;
+                const isVerified = hasResult ? Boolean(canaryProbeResult.verified) : false;
+                const pct = hasResult
+                  ? (isVerified ? 100 : probesList.length > 0 ? Math.round((passedCount / probesList.length) * 100) : 0)
+                  : 0;
+                const dashOffset = 251.2 - (251.2 * pct) / 100;
 
-                {/* 4 Dynamic Verification Probes */}
-                <div className="lg:col-span-2 space-y-2.5">
-                  {(canaryProbeResult?.probes || [
-                    { name: '1. Bytecode Compilation & Syntax Audit', status: 'PASSED', details: 'Python 3.13 bytecode compilation succeeded with 0 syntax errors or unhandled tokens', latency_ms: 1.4 },
-                    { name: '2. Concrete Syntax Tree (LibCST) Structural Check', status: 'PASSED', details: 'Audited 146 AST nodes across function signatures; zero existing business logic pruned', latency_ms: 2.2 },
-                    { name: '3. Synthetic Crash Replay Probe', status: 'PASSED', details: 'Replayed failing exception payload against patched code in isolated scratch sandbox: neutralized completely.', latency_ms: 8.6 },
-                    { name: '4. Invariant Regression Safety Check', status: 'PASSED', details: 'Core business logic invariants verified: catalog indexing, session storage, and route tables intact', latency_ms: 4.2 },
-                  ]).map((pr, idx) => (
-                    <div key={idx} className="p-3.5 rounded-xl bg-white/[0.02] border border-white/[0.06] flex items-center justify-between text-xs font-mono">
-                      <div className="flex items-center gap-3">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                        <div>
-                          <strong className="text-white block font-sans text-xs">{pr.name}</strong>
-                          <span className="text-[11px] text-slate-400">{pr.details}</span>
+                return (
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-center p-6 rounded-2xl bg-[#05070B] border border-white/[0.08]">
+                    {/* Circular Gauge */}
+                    <div className="flex flex-col items-center justify-center p-4 text-center">
+                      <div className="relative w-36 h-36 flex items-center justify-center">
+                        <svg className="w-full h-full -rotate-90" viewBox="0 0 100 100">
+                          <circle cx="50" cy="50" r="40" stroke="rgba(255,255,255,0.08)" strokeWidth="8" fill="none" />
+                          <circle
+                            cx="50" cy="50" r="40"
+                            stroke={!hasResult ? '#6366F1' : isVerified ? '#10B981' : '#F43F5E'}
+                            strokeWidth="8" fill="none"
+                            strokeDasharray="251.2" strokeDashoffset={dashOffset}
+                            className="transition-all duration-700"
+                          />
+                        </svg>
+                        <div className="absolute flex flex-col items-center">
+                          <span className="text-2xl font-black font-mono text-white">
+                            {runningCanary ? '...' : hasResult ? `${pct}%` : 'READY'}
+                          </span>
+                          <span className={`text-[10px] font-mono uppercase tracking-widest font-bold ${
+                            !hasResult ? 'text-indigo-300' : isVerified ? 'text-emerald-400' : 'text-rose-400'
+                          }`}>
+                            {runningCanary ? 'PROBING' : !hasResult ? 'SELECT FAULT' : isVerified ? 'VERIFIED' : 'REJECTED'}
+                          </span>
                         </div>
                       </div>
-                      <span className="text-emerald-400 font-bold px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20 shrink-0">
-                        {pr.status} · {pr.latency_ms || pr.latency || '2.0'}ms
+                      <span className={`text-xs font-mono font-bold mt-2 ${
+                        !hasResult ? 'text-slate-400' : isVerified ? 'text-emerald-400' : 'text-rose-400'
+                      }`}>
+                        {!hasResult
+                          ? 'Click any fault archetype to run live TestClient probe'
+                          : isVerified
+                          ? `${passedCount}/${probesList.length} Probes Passed · Safe to Promote`
+                          : (canaryProbeResult.verification_note || 'Canary detected live fault / regression')}
+                      </span>
+                      <span className="text-[11px] text-slate-400 font-mono mt-1">
+                        Sandbox: <strong className="text-cyan-300">{canaryProbeResult?.sandbox_id || 'awaiting run'}</strong>
+                        {canaryProbeResult?.execution_time_ms ? ` · ${canaryProbeResult.execution_time_ms}ms` : ''}
                       </span>
                     </div>
-                  ))}
-                </div>
-              </div>
+
+                    {/* Dynamic Verification Probes */}
+                    <div className="lg:col-span-2 space-y-2.5">
+                      {!hasResult ? (
+                        <div className="p-6 rounded-xl bg-white/[0.02] border border-white/[0.06] text-center text-xs font-mono text-slate-400">
+                          {runningCanary
+                            ? `Spawning isolated scratch sandbox for ${selectedCanaryFault} and replaying TestClient probes...`
+                            : 'Select any fault archetype above (or click "Run Canary Verification Probe") to execute a live isolated TestClient run.'}
+                        </div>
+                      ) : probesList.map((pr, idx) => {
+                        const prOk = String(pr.status).toUpperCase() === 'PASSED';
+                        return (
+                          <div
+                            key={idx}
+                            className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 text-xs font-mono ${
+                              prOk ? 'bg-white/[0.02] border-white/[0.06]' : 'bg-rose-950/20 border-rose-500/30'
+                            }`}
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              {prOk
+                                ? <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                                : <XCircle className="w-4 h-4 text-rose-400 shrink-0" />}
+                              <div className="min-w-0">
+                                <strong className="text-white block font-sans text-xs">{formatProbeName(pr.name)}</strong>
+                                <span className="text-[11px] text-slate-400 break-words block">{pr.details}</span>
+                              </div>
+                            </div>
+                            <span className={`font-bold px-2 py-0.5 rounded border shrink-0 ${
+                              prOk
+                                ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20'
+                                : 'text-rose-300 bg-rose-500/15 border-rose-500/30'
+                            }`}>
+                              {pr.status} · {pr.latency_ms ?? pr.latency ?? '0'}ms
+                            </span>
+                          </div>
+                        );
+                      })}
+                      {hasResult && !isVerified && canaryProbeResult?.error_message && (
+                        <div className="p-3 rounded-xl bg-rose-950/30 border border-rose-500/40 text-[11px] font-mono text-rose-300 break-words">
+                          Failure Trace: {canaryProbeResult.error_message}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Ephemeral Scratch Destruction Notice */}
               <div className="p-3.5 rounded-xl bg-emerald-950/20 border border-emerald-500/30 flex items-center justify-between text-xs font-mono">
@@ -2057,9 +2121,9 @@ export default function App() {
                         </div>
                         <input
                           type="range"
-                          min="512"
+                          min="64"
                           max="8192"
-                          step="256"
+                          step="64"
                           value={allocatedMb}
                           onChange={e => {
                             setCustomRamMb(parseInt(e.target.value, 10));
